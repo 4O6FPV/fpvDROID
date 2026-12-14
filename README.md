@@ -1,4 +1,4 @@
-[![discord](https://img.shields.io/discord/703636892901441577?logo=discord "Discord")](https://discord.gg/3shCmk8Fq2)
+[![discord](https://img.shields.io/discord/1579541820348567585?logo=discord "Discord")](https://discord.gg/3shCmk8Fq2)
 
 # fpvDROID
 
