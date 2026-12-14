@@ -43,7 +43,7 @@ bool GainControl::watch(const BankSeen &s, const LevelReading::Looked &a, const 
     return true;
   }
   // while the gain is the app's, only banks the chip took at its pick
-  if (ours && !(_bank_db >= 0 && std::fabs(_bank_db - _rule.db()) < StampedGain::kStampDb)) return false;
+  if (ours && !at(_rule.db())) return false;
   _level.add(a, b, t_ms);
   // the glance: a collapse of the stream answered without waiting for the reading to end
   if (const std::optional<float> g = _level.glance(t_ms); g && ours && _rule.glanced(*g, t_ms)) {
@@ -61,6 +61,25 @@ bool GainControl::watch(const BankSeen &s, const LevelReading::Looked &a, const 
   if (!_rule.read(r->size, r->len, t_ms)) return false;
   changed();
   return true;
+}
+
+bool GainControl::hdz_bank(const BankSeen &s, const HdzLevel::Looked &l) {
+  _bank_db = _stamps.of(s.stamp, s.gen, asked_db());
+  if (!_hdz) return false;
+  Hdz &h = *_hdz;
+  // by hand or the chip's own: never moved, and the stretch starts again with the next bank that is the app's
+  if (!ours()) {
+    h.level.restart();
+    return false;
+  }
+  // only banks the chip took at the pick
+  if (!at(h.pick.gain())) return false;
+  h.level.add(l);
+  const std::optional<HdzLevel::Read> r = h.level.stretch(s.fs);
+  if (!r) return false;
+  h.read = r->rms();
+  const double before = h.pick.gain();
+  return h.pick.update(h.read) != before;  // (a change ends a stretch: the next begins with the new gain's banks)
 }
 
 // The pick has changed, or the stream is a new one: what was read goes.
