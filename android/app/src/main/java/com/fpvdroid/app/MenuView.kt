@@ -135,6 +135,7 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
     private val group = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }   // status line, rail + card
     internal val body = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }   // the rail and the card
     private lateinit var rail: View
+    private lateinit var railPanel: RailPanel        // the rail's background, with the preview's hole in it
     private lateinit var preview: PreviewTile
     private lateinit var previewBox: FrameLayout     // the preview and the status badge over it
     private val previewAt = Rect()                   // where the listener was last told the preview is
@@ -217,7 +218,8 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
         // no background: behind the menu the screen is black but for the picture in the preview
         isClickable = true   // touches stop here: nothing behind the menu reacts
         rail = buildRail()
-        rail.background = rounded(Skin.PANEL, dp(22f), Skin.STROKE, dpi(1f))   // the preview clears its own hole in it
+        railPanel = RailPanel(Skin.PANEL, dp(22f), Skin.STROKE, dpi(1f))   // holed where the preview is (onLayout)
+        rail.background = railPanel
         rail.setPadding(dpi(8f), dpi(8f), dpi(8f), dpi(8f))
         card = FrameLayout(ctx).apply {
             background = rounded(Skin.PANEL, dp(22f), Skin.STROKE, dpi(1f))
@@ -275,13 +277,14 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
     }
 
     /**
-     * On a phone the menu takes the whole screen; on anything larger it stays a phone-sized group in the middle.
-     * The channel tiles take what height the card can spare, within reason.
+     * On a phone the menu takes the whole screen; on anything larger it stays a phone-shaped group in the middle,
+     * drawn as much larger as fills it ([uiScale]). The channel tiles take what height the card can spare, within
+     * reason.
      */
     override fun onMeasure(w: Int, h: Int) {
         val lp = group.layoutParams
         lp.width = min(MeasureSpec.getSize(w), dpi(1010f))
-        lp.height = min(MeasureSpec.getSize(h), dpi(470f))
+        lp.height = min(MeasureSpec.getSize(h), dpi(HEIGHT_DP))
         // the margin round the menu (the status's line inside it at the top): less of it on a short screen, where
         // every line counts, and above and below a third less again than at the sides
         val base = dpi(if (lp.height < dpi(SHORT_DP)) 12f else 18f)
@@ -297,14 +300,21 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
         super.onMeasure(w, h)
     }
 
-    /**
-     * The listener hears where the preview is (the picture is drawn there). Whatever moved it (another aspect ratio,
-     * another screen), this runs after it.
-     */
     override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
         super.onLayout(changed, l, t, r, b)
+        railPanel.hole(Rect().also(previewBox::getHitRect), preview.radius)   // (the box is the rail's own child)
+        placePreview()
+    }
+
+    /**
+     * The listener hears where the preview is (the picture is drawn there). Whatever moved it (another aspect ratio,
+     * another screen, a frame of the [slide]), this runs after it: its place in the layout, and as far down as the
+     * slide has it.
+     */
+    private fun placePreview() {
         val at = Rect(0, 0, preview.width, preview.height)
         offsetDescendantRectToMyCoords(preview, at)
+        at.offset(0, body.translationY.roundToInt())
         if (at != previewAt) {
             previewAt.set(at)
             on.onPreview(at.left, at.top, at.right, at.bottom, preview.radius)
@@ -321,9 +331,9 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
         body.animate().cancel()
         body.visibility = View.VISIBLE
         body.alpha = 0f
-        body.translationY = dp(10f)
-        body.animate().alpha(1f).translationY(0f).setDuration(OPEN_MS).setInterpolator(DecelerateInterpolator(1.5f))
-            .withEndAction(null).start()
+        body.translationY = dp(SLIDE_DP)
+        placePreview()
+        slide(1f, 0f, OPEN_MS, null)
     }
 
     /** The rail and the card go; the status line stays in its place while it has something to say. */
@@ -334,9 +344,13 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
         isClickable = false   // a tap anywhere but on the line's action is a tap on the picture
         render(state)
         body.animate().cancel()
-        body.animate().alpha(0f).translationY(dp(10f)).setDuration(CLOSE_MS).setInterpolator(DecelerateInterpolator(1.5f))
-            .withEndAction { body.visibility = View.INVISIBLE }.start()   // not GONE: the preview keeps its place
+        slide(0f, dp(SLIDE_DP), CLOSE_MS) { body.visibility = View.INVISIBLE }   // not GONE: the preview keeps its place
     }
+
+    /** The rail and the card fade and move to [alpha] and [y] px down; the picture follows the preview, every frame. */
+    private fun slide(alpha: Float, y: Float, ms: Long, after: Runnable?) =
+        body.animate().alpha(alpha).translationY(y).setDuration(ms).setInterpolator(DecelerateInterpolator(1.5f))
+            .setUpdateListener { placePreview() }.withEndAction(after).start()
 
     // ------------------------------------------------------------------------------------------ rail
     private fun buildRail(): View {
@@ -815,11 +829,16 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
         /** What Max screen Hz says of itself; the screen's rate now goes under it ([showScreenHz]). */
         const val MAX_HZ_WORDS = "Force max screen refresh rate, minimises latency"
         const val RAIL_DP = 204f
+        /** The menu is no higher than this (dp), and has room for all its words down to this wide ([uiScale] uses both). */
+        const val HEIGHT_DP = 470f
+        const val LEAST_WIDTH_DP = 760f
         /** A screen lower than this is short: most phones held sideways are, by a little. */
         const val SHORT_DP = 400f
         const val PEEK_MS = 150L
         const val OPEN_MS = 240L
         const val CLOSE_MS = 200L
+        /** How far down (dp) the rail and the card come from as the menu opens, and go as it closes. */
+        const val SLIDE_DP = 10f
         /** A tab's height (dp), the least it takes when the preview wants the room, and the gap between two. */
         const val TAB_DP = 42f
         const val TAB_MIN_DP = 30f
