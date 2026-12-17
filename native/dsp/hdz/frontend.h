@@ -14,6 +14,7 @@
 #include "mode.h"
 #include "mrc.h"
 #include "resample.h"
+#include "skip_count.h"
 #include "symbol_kind.h"
 
 namespace hdz {
@@ -48,6 +49,7 @@ struct EqIn {
   static constexpr int NB = 889, NC = 112;  // carriers -444 .. 444, comb carriers
   Kind kind;
   uint8_t ph;
+  uint8_t lost;  // (Symbol) its samples are placeholders (FrontEnd::push_lost)
   uint64_t sym;  // which symbol since the lock `band` is of
   float h2r[NC], h2i[NC], cnt[NC];
   union { std::complex<float> band[NB]; };  // (a union: EqIn())
@@ -61,6 +63,16 @@ struct EqIn {
   // plain members they were 14 kB of zeros for every symbol the sync side made, 3 to 6 % of its thread on an LG G7.
   EqIn() {}
 };
+
+// Samples that stand in for lost ones (FrontEnd::push_lost, push_sync's `lost`; the radio's HdzWatch for a bank the
+// stream lost): n values of faint noise, +-16 each, one step of the adapter's 12 bits as the decoder takes them. Not
+// zeros: a run of samples that were zeros has read as a header (FrontEnd::start_frame). seed: carried from one call
+// to the next.
+void placeholders(int16_t *iq, size_t n, uint32_t &seed);
+// The most lost samples in a row worth standing in for, in pairs at 40 MS/s: 16 of the adapter's banks, 3.3 ms (the
+// fork's number, not measured here). A longer hole is left a hole: the front end finds the symbols again by itself
+// (move_window, or a new lock).
+constexpr size_t kLostMost = 16 * 8192;
 
 class FrontEnd {
  public:
@@ -84,6 +96,12 @@ class FrontEnd {
   // names a mode the decoder does not take (mode.h undecoded_mode: the frames of such a mode read as one of the
   // decoder's, and decode to noise); those are counted (Status::held).
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b = nullptr);
+  // `pairs` samples were lost here (as push counts them; kLostMost at most): placeholders stand in for them, so that
+  // the symbols after them come when they are due. What the symbols in the placeholders say is not shown: their cells
+  // are taken (the frame's cells keep their places), every one doubted, so that the Hide keeps the picture before in
+  // their blocks; without the Hide (set_doubt), and until the frames' count is known (skip_count.h), the frame under
+  // way ends at them.
+  void push_lost(size_t pairs, const FrameFn &on_frame);
   // The same after the resampler: the band's samples (27 MS/s, 17 narrow) with the carrier at 0 Hz, as a Resampler of
   // the band writes them (so the resampler can run on another thread). A front end fed only this way never uses its
   // own resampler.
@@ -93,7 +111,8 @@ class FrontEnd {
   // thread) and gives the frames. It reads a symbol's band again half a window later, so it keeps the batch until
   // then; the batches it is done with are appended to `done`, for reuse. equalize_gap: batches were lost on the way.
   // A front end fed by push_sync is only ever fed that way; status() belongs to push_sync's thread.
-  void push_sync(const std::complex<float> *y, size_t n, std::vector<EqIn> &out, const std::complex<float> *y_b = nullptr);
+  // lost: the samples are placeholders for lost ones (push_lost; the caller made them, through its resampler).
+  void push_sync(const std::complex<float> *y, size_t n, std::vector<EqIn> &out, const std::complex<float> *y_b, bool lost);
   int antennas() const { return ants_; }
   // Low latency: a frame's rows go to on_frame every `rows` of them, with the symbol that completes them, and what is
   // left with its last; 0 (the default): the whole frame then. A frame started on schedule (its header not seen) comes
@@ -112,9 +131,11 @@ class FrontEnd {
 
  private:
   using cf = std::complex<float>;
+  // push_resampled, and what push_lost and push_sync's `lost` come to: the samples into the ring, placeholders noted
+  void samples(const cf *y, size_t n, const FrameFn &on_frame, const cf *y_b, bool lost);
   void run(const FrameFn &on_frame);
   bool acquire();
-  // (prefix.cpp from here to acq_prefix)
+  // (prefix.cpp from here to prefix_move)
   // ofdm.cp_start's sums of `syms` symbols of samples from `at` on (prefix_sums): per place in the symbol period, every
   // sample against the one N later (re, im), and the samples' power, summed
   // (the sums first and 16-byte aligned, as cp_start's arrays on the stack were)
@@ -163,13 +184,22 @@ class FrontEnd {
   struct Rows {
     int from = 0, to = 0;
   };
-  Rows frame_symbol(uint64_t s, int ph, const Equalized &e);
+  Rows frame_symbol(uint64_t s, int ph, const Equalized &e, bool lost);
+  // frame_symbol's steps, for a symbol from the mode's picture_from on (k: which of its frame's): one the equalizer
+  // read, its cells onto the frame's if it brings any; a lost one (push_lost), its cells taken and every one doubted
+  // (false: the frame ends with it); and a frame that ends before its stream is whole
+  void seen_cells(uint64_t s, int k, int ph, const Equalized &e, bool picture);
+  bool lost_cells(int k, int ph, const Equalized &e);
+  Rows end_short();
+  // (frames.cpp from here to mode_changed)
   void start_frame(uint64_t s, bool picture);  // a frame begins, at its header or on schedule
   uint64_t own_span() const;                   // symbols after the frame's start within which a header is its own
   bool told_by_status();                       // the VTX's status packets name its mode
   void mode_changed();                         // the frames go by another mode (vtx_mode_'s) from now on
   template <bool DOUBT>
   void take_cells(int ph, const float *scale, float err);  // DOUBT: with each cell's doubts (set_doubt)
+  // Room for the frame's cells: its stream's, and SLACK more until its count of symbols passed over is settled
+  size_t room() const { return vtx_mode_.mode().stream() + SLACK; }
   // sync side: a lock, an unlock or a move (n: its number), to the equalizer in order with the symbols
   void eq_event(EqIn::Kind k, uint32_t n = 0);
   void eq_apply(EqIn::Kind k, uint32_t n = 0);
@@ -243,6 +273,7 @@ class FrontEnd {
   VtxMode vtx_mode_;         // the VTX's mode, as its frames settle it: every frame is laid out by it
   PictureStart picture_;     // where its frames' pictures begin
   unsigned cycle_ = 0x7f;   // the places in the cycle of the mode's long_every frames this frame can have, a bit each
+  static constexpr unsigned any_cycle(const Mode &m) { return (1u << m.long_every) - 1; }  // ... nothing known: any
   int fly_ = 0;              // frames in a row started on schedule, their header not seen
   // frame_start_ is on the frames' rhythm: whole frames after the start before it (or after a header off the rhythm
   // that the next one agreed with). Only then is a header off it passed over (start_frame): a lock's first header is
@@ -262,6 +293,10 @@ class FrontEnd {
   } gain_[2];
   std::vector<uint8_t> cells_;
   size_t n_cells_ = 0;
+  // Cells past the stream's end a frame may hold until count_ has settled it: a symbol too many taken puts as many
+  // cells over (about five symbols' fit; a frame further over loses its last cells, which then come as cells that
+  // never came: blocks.cpp)
+  static constexpr size_t SLACK = 4096;
   int strip_rows_ = 0;                    // set_strips
   int row_out_ = 0;                       // rows of the frame under way given out already, or passed over
   int strip_syms_ = 0, strip_noise_ = 0;  // its picture symbols since, and those of them that are noise alone
@@ -295,6 +330,12 @@ class FrontEnd {
   // Two antennas: the gains with the antennas' weights in them, worked out with the gains (equalizer's side; here at
   // the end, so that the members above stay where they were)
   Mrc mrc_;
+  // The last run of placeholders (samples()), in samples as ny_ counts them (sync side; here at the end, as the two
+  // above)
+  uint64_t lost_from_ = 0, lost_to_ = 0;
+  // The frame's count of symbols passed over, which puts a misjudged symbol right before the frame is whole
+  // (equalizer's side)
+  SkipCount count_;
 };
 
 }  // namespace hdz

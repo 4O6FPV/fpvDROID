@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -106,7 +107,10 @@ struct Played {
 // After a wait the pace is the adapter's again. A watch that keeps up seldom waits (built plain: a few banks a watch,
 // while the decoder finishes the frame before, 4 ms at most). A wait of 2 s is a play's last: a watch that stands
 // still fails the checks, it does not hang them.
-static Played play(HdzWatch &watch, const Banks &banks, int rounds, bool wait_for_decoder = true) {
+// left_out: which banks (counted on through the rounds) are lost on the way and never reach the watch; the bank
+// after them goes with how many were (HdzWatch::bank's `missing`, as the radio counts them: BankOrder).
+static Played play(HdzWatch &watch, const Banks &banks, int rounds, bool wait_for_decoder = true,
+                   const std::function<bool(size_t)> &left_out = nullptr) {
   using Clock = std::chrono::steady_clock;
   const auto behind = [&] {
     const HdzWatch::Queued q = watch.queued();
@@ -118,6 +122,7 @@ static Played play(HdzWatch &watch, const Banks &banks, int rounds, bool wait_fo
   Clock::duration waited{};
   bool waits = true;  // until a wait of 2 s was not enough
   size_t n = 0;
+  uint64_t missing = 0;  // banks left out since the last one given
   for (int r = 0; r < rounds; r++)
     for (const auto &bank : banks) {
       std::this_thread::sleep_until(t0 + waited + std::chrono::duration<double>(double(n++) * kBank / hdztx::kFs));
@@ -129,8 +134,12 @@ static Played play(HdzWatch &watch, const Banks &banks, int rounds, bool wait_fo
         } while (waits && behind());
         waited += Clock::now() - tw;
       }
+      if (left_out && left_out(n - 1)) {
+        missing++;
+        continue;
+      }
       const double now = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
-      level.add(watch.bank(bank, now));
+      level.add(watch.bank(bank, now, std::exchange(missing, 0)));
       if (const std::optional<HdzLevel::Read> lv = level.stretch(40e6)) played.levels++, played.level = lv->rms();
     }
   played.waited_s = std::chrono::duration<double>(waited).count();
@@ -509,6 +518,38 @@ static void a_watch_through_missing_samples() {
   CHECK(st.fe.locked);
 }
 
+// Banks lost on the way (a full USB queue, the stream's own drops; the radio's bank numbers step over them): a bank in
+// every 37 from the first 0.1 s on, about two a frame. The watch stands placeholders in for each
+// (HdzWatch::fill_lost), so the symbols after it come when due and the frame goes on, the lost symbols' blocks kept
+// from the picture before: every picture after the lock comes, the test card each time. With that off
+// (Setup::fill_lost) the lost banks are left out, and each costs the watch the frame under way: far fewer.
+static void a_watch_through_lost_banks() {
+  constexpr double kPlay = 0.5;
+  const Banks banks = banks_of_the_vtx(hdz::k720p60, -1, 0xAA, kPlay);
+  const auto left_out = [](size_t seq) { return seq * kBank > 0.1 * hdztx::kFs && seq % 37 == 17; };
+  int pictures[2] = {}, wrong = 0;  // left out, stood in for
+  for (int fill = 1; fill >= 0; fill--) {
+    HdzWatch::Settings settings;
+    std::atomic<int> frames{0}, bad{0};
+    {
+      HdzWatch watch({kOffsetHz, Diversity::Off, true, hdz::Band::Wide, fill == 1}, settings, [&](const Frame &f) {
+        frames++;
+        if (std::abs(f.data[(100 * f.width + 60) * 4] - 191) > 8) bad++;  // (the card's first bar: 75 % grey)
+      });
+      play(watch, banks, 1, true, left_out);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    pictures[fill] = frames, wrong += fill ? bad.load() : 0;
+  }
+  const int sent = static_cast<int>(kPlay * hdz::k720p60.fps());
+  if (g_verbose)
+    std::printf("a bank in 37 lost: %d pictures of %d sent with them stood in for (%d not the card), %d with them left out\n",
+                pictures[1], sent, wrong, pictures[0]);
+  CHECK(pictures[1] >= sent - 6);  // (the lock, and the first frames that settle the mode)
+  CHECK(pictures[1] >= pictures[0] + sent / 4);
+  CHECK(wrong == 0);
+}
+
 // The status is of the moment it is asked, as the radio's around it is: the front end's frames, EVM and signal as of
 // its last block, not of up to 0.1 s before. Asked after every bank of a watch at the adapter's pace, its frames are
 // as many as the decoder has already given, or one fewer (the front end counts a frame before the decoder has it, but
@@ -528,7 +569,7 @@ static void the_status_is_of_the_moment() {
     for (int r = 0; r < 4; r++)
       for (const auto &bank : banks) {
         std::this_thread::sleep_until(t0 + std::chrono::duration<double>(double(n++) * kBank / hdztx::kFs));
-        watch.bank(bank, std::chrono::duration<double>(Clock::now().time_since_epoch()).count());
+        watch.bank(bank, std::chrono::duration<double>(Clock::now().time_since_epoch()).count(), 0);
         const int had = given;  // (before the status is asked: a frame given since is not held against it)
         const int short_by = had - static_cast<int>(watch.status().fe.frames);
         asked++, behind += short_by > 1, most_behind = std::max(most_behind, short_by);
@@ -600,7 +641,7 @@ static void a_watch_cut_short(const Banks &banks) {
   std::atomic<int> frames{0};
   for (const Diversity d : {Diversity::Off, Diversity::Combine, Diversity::Best}) {
     HdzWatch watch({kOffsetHz, d, true}, settings, [&](const Frame &) { frames++; });
-    for (size_t i = 0; i < 300 && i < banks.size(); i++) watch.bank(banks[i], 0);  // as fast as they go in
+    for (size_t i = 0; i < 300 && i < banks.size(); i++) watch.bank(banks[i], 0, 0);  // as fast as they go in
   }
   CHECK(frames >= 0);  // (it came back)
 }
@@ -831,6 +872,7 @@ int main(int argc, char **argv) {
   a_watch(banks_of_the_vtx(hdz::k540p60, 0x33), Diversity::Combine, 4, hdz::k540p60, "4:3");
   a_watch_in_the_wrong_band();
   a_watch_through_missing_samples();
+  a_watch_through_lost_banks();
   the_status_is_of_the_moment();
   a_watch_hides_blocks_received_badly();
   a_watch_turns_hiding_off_and_on();

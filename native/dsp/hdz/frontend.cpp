@@ -20,43 +20,6 @@ namespace {
 using cf = std::complex<float>;
 constexpr int SEARCH_SYMS = 64;           // symbols whose power lines the band up with the mask
 constexpr int HOLD = 512;                 // symbols (20 ms) without pilot coherence before the lock is given up
-// FrontEnd::cycle_ with nothing known: any place in the mode's cycle of long frames (mode.h)
-constexpr unsigned any_cycle(const Mode &m) { return (1u << m.long_every) - 1; }
-// `gap` symbols as frames of mode m: how many they are (to the nearest), and the symbols over, one for each long
-// frame among them
-struct Frames {
-  int64_t n, longs;
-};
-constexpr Frames frames_in(const Mode &m, uint64_t gap) {
-  const uint64_t cyc = uint64_t(m.cycle());
-  const int64_t n = int64_t((gap * uint64_t(m.long_every) + cyc / 2) / cyc);
-  return {n, int64_t(gap) - n * m.frame};
-}
-// Whether `gap` symbols are whole frames of mode m apart: m.frame each and a symbol more for about every
-// m.long_every-th (now and then fewer: the VTX's frames keep its camera's time, which no fixed cycle matches, so this
-// does not go by FrontEnd::cycle_) ...
-constexpr bool whole_frames(const Mode &m, uint64_t gap) {
-  const auto [n, longs] = frames_in(m, gap);
-  return n >= 1 && longs >= 0 && longs <= n / m.long_every + 1;
-}
-// ... of any mode a front end of the band takes
-bool whole_frames(uint64_t gap, Band band) {
-  return std::any_of(std::begin(kModes), std::end(kModes),
-                     [gap, band](const Mode *m) { return m->band == band && whole_frames(*m, gap); });
-}
-// Whether a header `gap` symbols after a frame's start is late against whole frames of mode m, by no more than a
-// header can be seen late: past the most long frames' symbols they can have, its 13 symbols ending before the mode's
-// first picture symbol (its run of the header's kind goes on to there; a fade took its first symbols)
-constexpr bool late_header(const Mode &m, uint64_t gap) {
-  const auto [n, longs] = frames_in(m, gap);
-  const int64_t late = longs - (n / m.long_every + 1);
-  return n >= 1 && late > 0 && late <= m.picture_from - 16;
-}
-static_assert(late_header(k540p90crop, 285 + 39) && !late_header(k540p90crop, 285 + 40) &&
-                  late_header(k1080p30, 853 + 18) && !late_header(k1080p30, 853 + 19) &&
-                  late_header(k720p60, 427 + 1) && !late_header(k720p60, 427 + 2),
-              "late past a long frame by up to 39 symbols in 540p90 crop, 18 in 1080p30, 1 in 720p60");
-constexpr int FLY_MAX = 30;               // frames (0.5 s) started on schedule without their header being seen
 constexpr int UNREAD = 8;                 // symbols in a row the equalizer cannot read before the cyclic prefix is asked ...
 constexpr int UNREAD_EVERY = 64;          // ... and again every so many while that goes on
 constexpr int MOVES_UNREAD = 3;           // window moves in a row the equalizer did not read after: then lock again
@@ -197,7 +160,7 @@ FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas, Band band)
       seen_(look_ + 1, Seen{nullptr, 0}),
       vtx_mode_(band_),
       picture_(vtx_mode_.mode()),
-      cells_(MAX_STREAM + Layout::PIECE),  // (take_cells writes whole pieces: up to a piece past the stream's end)
+      cells_(MAX_STREAM + SLACK + Layout::PIECE),  // (take_cells writes whole pieces: up to a piece past the stream's end)
       shown_mode_(&vtx_mode_.mode()) {}
 
 void FrontEnd::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b) {
@@ -213,8 +176,33 @@ void FrontEnd::push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, co
   }
 }
 
+void placeholders(int16_t *iq, size_t n, uint32_t &seed) {
+  for (size_t i = 0; i < n; i++) seed = seed * 1664525u + 1013904223u, iq[i] = int16_t(seed >> 31 ? 16 : -16);
+}
+
+void FrontEnd::push_lost(size_t pairs, const FrameFn &on_frame) {
+  constexpr size_t PIECE = 1024;
+  int16_t a[2 * PIECE], b[2 * PIECE];
+  uint32_t seed = uint32_t(ny_);
+  for (size_t n; pairs; pairs -= n) {
+    n = std::min(pairs, PIECE);
+    placeholders(a, 2 * n, seed);
+    const size_t got = rs_.process(a, n, rs_out_.data());
+    if (ants_ == 2) placeholders(b, 2 * n, seed), rs_b_.process(b, n, rs_out_b_.data());
+    samples(rs_out_.data(), got, on_frame, ants_ == 2 ? rs_out_b_.data() : nullptr, true);
+  }
+}
+
 void FrontEnd::push_resampled(const cf *y, size_t n, const FrameFn &on_frame, const cf *y_b) {
+  samples(y, n, on_frame, y_b, false);
+}
+
+void FrontEnd::samples(const cf *y, size_t n, const FrameFn &on_frame, const cf *y_b, bool lost) {
   assert((y_b != nullptr) == (ants_ == 2));
+  if (lost) {  // placeholders: one run with the last, when they follow on from them (track() marks their symbols)
+    if (ny_ != lost_to_) lost_from_ = ny_;
+    lost_to_ = ny_ + n;
+  }
   while (n) {  // in pieces push's size, so the ring never laps what run() still needs
     const size_t m = std::min<size_t>(n, rs_out_.size());
     // (two straight copies: sample by sample with the index masked this was a fifth of the two-antenna front end)
@@ -231,10 +219,10 @@ void FrontEnd::push_resampled(const cf *y, size_t n, const FrameFn &on_frame, co
   }
 }
 
-void FrontEnd::push_sync(const cf *y, size_t n, std::vector<EqIn> &out, const cf *y_b) {
+void FrontEnd::push_sync(const cf *y, size_t n, std::vector<EqIn> &out, const cf *y_b, bool lost) {
   static const FrameFn none = [](const uint8_t *, size_t, const Mode &, int, int) {};
   eq_out_ = &out;
-  push_resampled(y, n, none, y_b);
+  samples(y, n, none, y_b, lost);
   eq_out_ = nullptr;
 }
 
@@ -383,16 +371,6 @@ double FrontEnd::fft_symbol(double start) {
   return 2 * M_PI * (frac - BACK) / N;  // the window is `frac - BACK` samples off the prefix's end
 }
 
-// Where the cyclic prefix puts the symbols' start, by the 8 symbols before the one at sym_t_: `move` samples from the
-// window's place (-T / 2 < move <= T / 2). False: they show no prefix (no signal).
-bool FrontEnd::prefix_move(int &move) const {
-  std::complex<double> cw;
-  int at;
-  if (!cp_start(uint64_t(sym_t_) - 8 * T, 8, at, cw)) return false;
-  move = at <= T / 2 ? at : at - T;
-  return true;
-}
-
 void FrontEnd::track(const FrameFn &on_frame) {
   while (locked_) {
     const double w = sym_t_ + CP - BACK;
@@ -493,6 +471,8 @@ void FrontEnd::track(const FrameFn &on_frame) {
     // EqIn; e, ex[antenna]: the same, bin j at [j - B0] (a pointer B0 before the band would be outside the array)
     EqIn &in = eq_out_ ? eq_out_->emplace_back() : own_[sym_in_ % own_.size()];
     in.kind = EqIn::Symbol, in.sym = sym_in_, in.ants = uint8_t(ants_);
+    // placeholders in this symbol's window (more than a sixteenth of it)
+    in.lost = sym_t_ + N - N / 16 > double(lost_from_) && sym_t_ + N / 16 < double(lost_to_);
     cf *const e = in.band;
     cf *const ex[2] = {e, ants_ == 2 ? in.band_b : nullptr};
     {
@@ -607,7 +587,7 @@ void FrontEnd::equalize_in(const EqIn &in, const FrameFn &on_frame, bool timed) 
   const double t0 = timed ? now() : 0;
   const Equalized e = equalize_symbol(s, then.in->band, in.h2r, in.h2i, in.cnt, in.ants == 2 ? &sec : nullptr, in.dc);
   count_unread(s, e.shares);
-  const Rows rows = frame_symbol(s, in.ph, e);
+  const Rows rows = frame_symbol(s, in.ph, e, then.in->lost != 0);
   if (timed) prof_.equalize += now() - t0;
   if (told_by_status() || rows.from == rows.to) return;
   // a strip, or the frame whole (its last rows): given on, unless the VTX itself says it is in a mode the decoder does
@@ -616,128 +596,6 @@ void FrontEnd::equalize_in(const EqIn &in, const FrameFn &on_frame, bool timed) 
   const size_t from = rows.from * m.row_cells(), to = std::min(n_cells_, rows.to * m.row_cells());
   if (!undecoded_mode(dl_.osd())) on_frame(cells_.data() + from, to - from, m, rows.from, rows.to);
   else if (rows.to == m.rows) frames_held_++;
-}
-
-// Begins the frame that starts 15 symbols before s, if one does: s ends its header (ofdm.frame_starts: a run of 13
-// QPSK-like symbols, the frame starts 3 before it), or no header shows and a frame is due there on schedule.
-// A fade, or an input too strong, can take a header and leave the picture symbols after it. The frames come m.frame
-// symbols apart and every m.long_every-th one more (m: the mode). cycle_ holds the places in that cycle the current
-// frame can still have (a bit each; the long gap follows the last place): every header seen strikes those that do
-// not fit the symbols since the last start. With one place left the next frame is started on schedule when its
-// header does not show: for FLY_MAX frames in a row at most, and only while the last frame read said the mode
-// (VtxMode::agreed).
-//
-// A header that ends a symbol after a frame was begun on schedule is that frame's: the frame stays where it began and
-// goes on as one whose header was seen (read for its mode, given in strips, judged as those are at its end). MEASURED
-// on rec-221735 (1080p30, 240 frames): the VTX's header comes a symbol late against its picture in the long frame of a
-// cycle through stretches of frames (mode.h), and a long frame comes after three frames now and then, not four (3
-// times), so with the cycle known such a frame is due while its header's run stands at 12: 38 frames as recorded. Begun
-// there its picture is where the mode has it (the schedule keeps the pictures' time through such a stretch), but as a
-// frame begun on schedule it came whole and never in strips, and was given up as noise wherever its symbols' error is
-// over -18 dB: with noise added at 20 dB or less every one of them, a sixth of the recording's frames. The frame is not
-// moved to the header: one whose header's first symbol noise took for a picture symbol ends a symbol late too, and is
-// where the schedule has it. (Moved, the next frames' places taken from the longer gap, the recordings gave the same
-// frames to within one in 6000.)
-//
-// A header late against the frames' rhythm, once that is known (rhythm_), is the header of the frame at the rhythm's
-// place, which began neither at a header nor on schedule (late_header: its 13 symbols end before the mode's first
-// picture symbol; it comes half a frame or more after the last start, past the frame's own span: own_span): it begins
-// nothing, and is no sign that the frames moved. Missing samples bring them sooner (a lost bank by 5 symbols, and the
-// window is moved), and no loss of whole banks that leaves the window on the symbols (in the wide band 55, 110, ...
-// banks: 288, 576, ... symbols) puts them late against the rhythm in any mode. MEASURED on rec-134831 as recorded, on
-// main 9fed9fc: two such headers 285 symbols apart, 11 and 10 late, were taken for moved frames (below), and the true
-// headers of the next two frames, off that, began none: two whole frames. (On main 29a84cd the seventeen recordings
-// never take two late headers for moved frames: the rule passes over 10 to 21 headers in each condition and changes
-// no frame.)
-void FrontEnd::start_frame(uint64_t s, bool picture) {
-  special_run_ = picture ? 0 : special_run_ + 1;
-  const Mode &m = vtx_mode_.mode();
-  const int le = m.long_every, cyc = m.cycle();
-  // where the frame would start, and how long after the last one's start (0: there was none since the lock)
-  const uint64_t start = s - 15, gap = have_start_ ? start - frame_start_ : 0;
-  bool seen = special_run_ == 13 && s >= 15;
-  if (seen && have_start_ && gap < own_span()) {  // that frame's own
-    if (gap == 1 && in_frame_ && frame_sched_) frame_sched_ = false, fly_ = 0;  // its own, a symbol late (above)
-    return;
-  }
-  // A header where no frame can begin is noise's (a fade's end, samples that were zeros: kepyur MEASURED 125 such in 4 s
-  // of a phone's recording, each a frame cut short and a frame of noise begun). Once the frames' rhythm is known
-  // (rhythm_), such a header begins nothing, unless the header before it was such a one too and this one is whole
-  // frames after that one: the frames have moved. Whole frames of any mode: a VTX set to another mode has its headers
-  // off the old mode's rhythm. (One late against the rhythm is its frame's own, seen late: above.)
-  const bool fits = whole_frames(gap, band_);
-  bool moved = false;
-  if (seen && rhythm_ && !fits && gap < 64 * uint64_t(cyc)) {
-    if (late_header(m, gap)) {
-      seen = false;
-    } else {
-      seen = moved = have_odd_ && whole_frames(start - odd_start_, band_);
-      have_odd_ = true, odd_start_ = start;
-    }
-  }
-  const bool known = (cycle_ & (cycle_ - 1)) == 0;
-  const bool due = !seen && known && vtx_mode_.agreed() && fly_ < FLY_MAX &&
-                   s == frame_start_ + m.frame + (cycle_ == 1u << (le - 1)) + 15;
-  if (!seen && !due) return;
-  if (vtx_mode_.frame_begins(seen, gap)) {  // the VTX's mode is another now, and this frame the first laid out by it
-    mode_changed();
-  } else {
-    const auto [n, longs] = frames_in(m, gap);  // frames, long gaps passed
-    unsigned next = 0;
-    for (int c = 0; c < le; c++)
-      if ((cycle_ >> c & 1) && (c + n) / le == longs) next |= 1u << (c + n) % le;
-    cycle_ = have_start_ && gap < 64 * uint64_t(cyc) && next ? next : any_cycle(m);
-  }
-  have_odd_ = false;
-  if (!due) rhythm_ = fits || moved;
-  fly_ = due ? fly_ + 1 : 0;
-  frame_sched_ = due, frame_syms_ = frame_bad_ = frame_noise_ = 0;
-  picture_.frame_begins(seen);
-  if (in_frame_) dropped_++;
-  in_frame_ = true, have_start_ = true;
-  frame_start_ = start;
-  n_cells_ = 0;
-  row_out_ = strip_syms_ = strip_noise_ = 0;
-}
-
-// The symbols after the last frame's start within which a header seen is that frame's own, and begins nothing: up to
-// HEADER_SPAN (a fade can cut the run of the header's kind after the header short, and 13 more of it look like a header
-// of their own). And all its picture, when the frame has said the VTX's mode by the run of the header's kind after its
-// header (540p90 crop, 1080p30: VtxMode::frame_says_long_header; a frame begun at a header-like run inside a picture
-// reads as 720p60): it is the VTX's frame, and a header in its picture is a header-like run (a fade's turned symbols).
-// After a lock or a move, until two headers whole frames apart showed the frames' rhythm (rhythm_), such a run began a
-// frame of its own, 60 to 200 symbols into the true one, which went. The span ends where the next frame's header can
-// come at the soonest, should this one's have been seen late (late_header): the frame's word proves its header, not
-// its place to the symbol (a 540p90 crop frame reads as such begun up to 7 symbols late, a 1080p30 one up to 11), so
-// the frames' rhythm still waits for the next header. (Taken as the rhythm, a frame begun two symbols early after a
-// move had the next nine headers passed over as late.) MEASURED on the phone's seventeen recordings that decode
-// (antenna A, whole) on main 29a84cd, as recorded, with a lost bank every 0.7 s and with noise to 14, 11 and 8 dB:
-// true frames given up for a later header 4 -> 0, 4 -> 0, 4 -> 1, 3 -> 1, 10 -> 4; frames given 1, 1, 2, 0 and 1 more,
-// whole frames the same; 2 to 7 fewer dropped.
-uint64_t FrontEnd::own_span() const {
-  const Mode &m = vtx_mode_.mode();
-  return vtx_mode_.frame_says_long_header() ? uint64_t(m.frame - (m.picture_from - 16)) : uint64_t(HEADER_SPAN);
-}
-
-// The VTX's status packets name its mode (told_mode): the frames go by it from the first two in a row on, and a frame
-// under way laid out by another mode goes. True when they changed the mode. (Looked at once a packet.)
-bool FrontEnd::told_by_status() {
-  const Osd &o = dl_.osd();
-  if (o.packets == told_packets_) return false;
-  told_packets_ = o.packets;
-  const Mode *t = told_mode(o, band_);
-  if (!t || !vtx_mode_.told(*t)) return false;
-  if (in_frame_) in_frame_ = false, dropped_++;
-  mode_changed();
-  return true;
-}
-
-// The frames go by vtx_mode_'s mode from now on (its frames voted it in, or the VTX's status said it): where in its
-// cycle of long frames the next one is, is not known, and where its pictures begin is its own.
-void FrontEnd::mode_changed() {
-  const Mode &m = vtx_mode_.mode();
-  cycle_ = any_cycle(m), shown_mode_ = &m;
-  picture_.mode(m);
 }
 
 FrontEnd::Equalized FrontEnd::equalize_symbol(uint64_t s, const cf *band, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec, float dc) {
@@ -866,11 +724,28 @@ void FrontEnd::count_unread(uint64_t s, const SymbolKinds::Shares &c) {
   if (eq_move_ && (read_run_ = unread ? 0 : read_run_ + 1) == UNREAD) moves_read_ = eq_move_, eq_move_ = 0;
 }
 
-FrontEnd::Rows FrontEnd::frame_symbol(uint64_t s, int ph, const Equalized &e) {
-  const int na = LAY.n_all_data;
-  const bool picture = kinds_.picture(s, e.shares);
-  if (picture) {  // the picture symbols' constellation error (ofdm.py's, of the symbols with inner-ring points)
-    const double err = double(e.err) / na, a = evm_acc_;
+// The frame ends here, before its stream is whole: its cells are in place only up to n_cells_ (samples were lost
+// before the frames' count was known, or the count could not be put right: SkipCount::settle). Given whole all the
+// same once it has said its mode and has a row of cells: its units past n_cells_ come as cells that never came, every
+// one doubted, and the Hide keeps the picture before in them (so a frame in strips still reaches the bottom: video.h
+// Frame). Without the Hide it goes.
+FrontEnd::Rows FrontEnd::end_short() {
+  in_frame_ = false;
+  const Mode &m = vtx_mode_.mode();
+  if (!doubt_ || !vtx_mode_.frame_said() || n_cells_ < size_t(m.row_cells())) {
+    dropped_++;
+    return {};
+  }
+  frames_++;
+  return {row_out_, m.rows};
+}
+
+FrontEnd::Rows FrontEnd::frame_symbol(uint64_t s, int ph, const Equalized &e, bool lost) {
+  // A lost symbol (push_lost) is placeholders: nothing of it is judged, and it teaches no rule its kind would (the
+  // line between the kinds, where pictures begin, the error). It passes for a picture symbol: no header is found in it.
+  const bool picture = lost || kinds_.picture(s, e.shares);
+  if (picture && !lost) {  // the picture symbols' constellation error (ofdm.py's, of the symbols with inner-ring points)
+    const double err = double(e.err) / LAY.n_all_data, a = evm_acc_;
     evm_acc_ = a >= 0 ? a + (err - a) / 256 : err;
   }
 
@@ -882,35 +757,34 @@ FrontEnd::Rows FrontEnd::frame_symbol(uint64_t s, int ph, const Equalized &e) {
   if (in_frame_ && !frame_sched_ && !vtx_mode_.symbol(int(s - frame_start_), picture)) in_frame_ = false, dropped_++;
   const Mode &m = vtx_mode_.mode();
   if (!in_frame_ || s < frame_start_ + m.picture_from) return {};
-  const bool noise = SymbolKinds::noise_alone(e.shares);
-  frame_syms_++, frame_bad_ += e.err > BAD_SYM * na, frame_noise_ += noise;
-  strip_syms_++, strip_noise_ += noise;
-  // whether its picture has begun, and where: learned from a frame begun at its header, in a clean signal
-  picture_.symbol(int(s - frame_start_), picture, kinds_.quiet());
-  // Cells from a picture symbol (SymbolKinds::picture_cells: by how its cells lie, else by the line), and from one a
-  // fade has pushed under the line (SymbolKinds::faded_picture): that only inside the frame's own picture once it has
-  // begun, where the symbols around it are picture symbols (720p60's symbols 17 and 18 are of the header's kind, and
-  // the next frame's 0 and 1). Neither before the symbol the mode's pictures are taken from (PictureStart: noise can
-  // take the header's last symbols for picture; from that one on, in a frame whose picture begins later, a symbol
-  // whose points lie on the axes is the header's until the picture has begun: Place::Before).
-  using Place = SymbolKinds::Place;
-  const Place at = !picture_.begun() ? Place::Before : s + 2 < frame_start_ + m.frame ? Place::Inside : Place::End;
-  if (s >= frame_start_ + picture_.from() && kinds_.picture_cells(s, e.shares, at, [&] { return own_share(e); }))
-    doubt_ ? take_cells<true>(ph, e.scale, e.err) : take_cells<false>(ph, e.scale, e.err);
+  const int k = int(s - frame_start_);
+  if (!lost) seen_cells(s, k, ph, e, picture);
+  else if (!lost_cells(k, ph, e)) return end_short();
+  // The frame's own symbols are all in: its count of symbols passed over puts a misjudged one right, or leaves the
+  // cells in place only up to n_cells_; and a frame with no doubtful symbol teaches its count (skip_count.h)
+  if (!count_.settled() && k >= m.frame - 1 &&
+      !count_.settle(cells_.data(), n_cells_, room(), rhythm_, !frame_sched_))
+    return end_short();
   // The frame is whole when its stream is, normally in the next frame's symbol TAIL_END (in a long frame's next
   // frame one later). One whose cells a fade cut short goes when that later one is past (after a frame that is not
   // long it is the next header's, which carries no cells), the rest of its stream zero.
-  if (n_cells_ < m.stream() && s != frame_start_ + m.frame + TAIL_END + 1) {
+  if ((n_cells_ < m.stream() || !count_.settled()) && s != frame_start_ + m.frame + TAIL_END + 1) {
     // Strips (set_strips): the rows whose cells are all here, once there are enough of them and the frame has said its
     // mode (one that says another is given up there; one started without a header says none: whether that one is a
     // picture is known at its end only). A strip whose symbols were mostly noise alone is passed over: the picture
     // before stays in its rows (kepyur's, 66ecb98).
-    const int rows = int(n_cells_ / m.row_cells());
+    // Cells the frame's count may yet move, or doubt, are held (SkipCount::firm): the rows before them go as they
+    // come. (Where the count gives up a frame whose start is not confirmed, the strips given stay, as a frame dropped
+    // partway leaves them; holding every such frame's strips to its end cost 7 ms in 13 % of a weak 720p60
+    // recording's frames as recorded, in 85 % at 14 dB.)
+    const int rows = std::min<int>(m.rows, int(count_.firm(n_cells_) / m.row_cells()));
     if (strip_rows_ <= 0 || !vtx_mode_.frame_said() || rows - row_out_ < strip_rows_) return {};
     const bool passed_over = 2 * strip_noise_ > strip_syms_;
     strip_syms_ = strip_noise_ = 0;
-    const int from = std::exchange(row_out_, rows);
-    return passed_over ? Rows{} : Rows{from, rows};
+    // (whole strips: after a hold more than one may be in; the rest goes with the next, or the last)
+    const int to = row_out_ + (rows - row_out_) / strip_rows_ * strip_rows_;
+    const int from = std::exchange(row_out_, to);
+    return passed_over ? Rows{} : Rows{from, to};
   }
   in_frame_ = false;
   // started without a header and mostly noise (an input too strong gives whole frames of it), or noise alone with a
@@ -921,6 +795,52 @@ FrontEnd::Rows FrontEnd::frame_symbol(uint64_t s, int ph, const Equalized &e) {
   }
   frames_++;
   return {row_out_, m.rows};
+}
+
+void FrontEnd::seen_cells(uint64_t s, int k, int ph, const Equalized &e, bool picture) {
+  const Mode &m = vtx_mode_.mode();
+  const bool noise = SymbolKinds::noise_alone(e.shares);
+  frame_syms_++, frame_bad_ += e.err > BAD_SYM * LAY.n_all_data, frame_noise_ += noise;
+  strip_syms_++, strip_noise_ += noise;
+  // whether its picture has begun, and where: learned from a frame begun at its header, in a clean signal
+  picture_.symbol(k, picture, kinds_.quiet());
+  // Cells from a picture symbol (SymbolKinds::picture_cells: by how its cells lie, else by the line), and from one a
+  // fade has pushed under the line (SymbolKinds::faded_picture): that only inside the frame's own picture once it has
+  // begun, where the symbols around it are picture symbols (720p60's symbols 17 and 18 are of the header's kind, and
+  // the next frame's 0 and 1). Neither before the symbol the mode's pictures are taken from (PictureStart: noise can
+  // take the header's last symbols for picture; from that one on, in a frame whose picture begins later, a symbol
+  // whose points lie on the axes is the header's until the picture has begun: Place::Before).
+  using Place = SymbolKinds::Place;
+  const Place at = !picture_.begun() ? Place::Before : s + 2 < frame_start_ + m.frame ? Place::Inside : Place::End;
+  const bool take = s >= frame_start_ + picture_.from() &&
+                    kinds_.picture_cells(s, e.shares, at, [&] { return own_share(e); });
+  // Among the frame's own symbols a doubtful one (SymbolKinds::doubtful) goes to the frame's count with its cells,
+  // which are worked out for that even when it is passed over: the count may take it back (skip_count.h)
+  const bool mid = k < m.frame, doubtful = SymbolKinds::doubtful(e.shares, take);
+  const uint32_t before = uint32_t(n_cells_);
+  if (take || (mid && doubtful)) doubt_ ? take_cells<true>(ph, e.scale, e.err) : take_cells<false>(ph, e.scale, e.err);
+  if (mid && doubtful)
+    count_.doubtful({k, take ? SkipCount::Took::Cells : SkipCount::Took::None, e.shares.axes, kinds_.loudness(s), before,
+                     uint32_t(n_cells_) - before},
+                    cells_.data() + before);
+  else if (mid)
+    count_.sure(take);
+  if (!take) n_cells_ = before;
+}
+
+// Its cells are taken where they belong, every one doubted, so that the cells after it keep their places and the Hide
+// keeps the picture before in its blocks. Only once the frames' count is known (it may be one of the symbols without
+// cells: SkipCount), and with the Hide on: else the picture ends here (false).
+bool FrontEnd::lost_cells(int k, int ph, const Equalized &e) {
+  frame_syms_++, frame_bad_ += e.err > BAD_SYM * LAY.n_all_data;
+  strip_syms_++;
+  if (!doubt_ || !count_.known()) return false;
+  const uint32_t before = uint32_t(n_cells_);
+  take_cells<true>(ph, e.scale, e.err);
+  for (size_t i = before; i < n_cells_; i++) cells_[i] |= kAllDoubts;
+  if (k < vtx_mode_.mode().frame)
+    count_.doubtful({k, SkipCount::Took::Lost, 0.5f, -1, before, uint32_t(n_cells_) - before}, cells_.data() + before);
+  return true;
 }
 
 // The symbol in eq_ is a picture symbol: its cells onto the frame's. Decisions (ofdm.decide) as the four stream bits
@@ -953,7 +873,7 @@ void FrontEnd::take_cells(int ph, const float *scale, float err) {
     add_doubts(z + 2 * MID, END - MID, scale[1], u, c);
     carriers_.add_doubts(z + 2 * B0, scale, DATA_CELL[ph] + B0, inv_mean, u, c);
   }
-  const size_t n = std::min<size_t>(LAY.n_cell[ph], vtx_mode_.mode().stream() - n_cells_);
+  const size_t n = std::min<size_t>(LAY.n_cell[ph], room() - n_cells_);
   uint8_t *const out = cells_.data() + n_cells_;
   const Layout::Piece *p = LAY.piece[ph];
   for (size_t done = 0; done < n; done += p++->len) std::memcpy(out + done, c + p->from, Layout::PIECE);

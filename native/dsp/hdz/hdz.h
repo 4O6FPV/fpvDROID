@@ -33,6 +33,9 @@ class Decoder {
   Decoder &operator=(const Decoder &) = delete;
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b = nullptr);
   Status status() const { return fe_.status(); }
+  void set_strips(int rows) { fe_.set_strips(rows); }  // on_frame then with every strip drawn into the picture
+  // `pairs` samples were lost here: placeholders stand in for them (FrontEnd::push_lost)
+  void lost(size_t pairs, const FrameFn &on_frame);
   const Osd &osd() const { return fe_.osd(); }  // the data link's state (same thread as push)
   Profile profile() const;  // seconds per stage so far
 
