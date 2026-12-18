@@ -12,8 +12,16 @@ burst is too weak).
 Smooth lines, two-antenna diversity, tuning beside the channel and the sturdier USB streaming come from
 [Play RX](https://github.com/scerstt/PlayRX), which built them on top of kepyur for Windows.
 
-The TP-Link Archer T3U (`2357:012d`) and T3U Plus (`2357:0138`) carry the same chip and should work the same
-way, but are untested so far: reports welcome.
+The TP-Link Archer T3U (`2357:012d`), T3U Plus (`2357:0138`) and T5U Plus (`2357:0116`) carry the same chip and
+should work the same way, but are untested so far: reports welcome. No source names the T5U Plus's chip outright: it
+is taken by its USB ID, which Realtek's own 88x2bu driver (v5.13.1, 2021) and Linux's `rtw88_8822bu` list as an
+RTL8822B, as they do the T4U v3's.
+
+An adapter's USB ID goes in two places. One is the app's USB filter (`android/app/src/main/res/xml/device_filter.xml`):
+Android starts the app for what it lists, and the app opens nothing else. The other, for an ID that is not Realtek's
+own, is wifi-sdr's alias table (`kUsbAliases`, through [the patch](../patches/README.md)), or the radio refuses the
+adapter as "not the requested adapter". ctest `adapter_ids` checks that the two agree. The web version lists the IDs
+itself: `ADAPTERS` in `web/site/app.js`, and the Zadig and udev steps in `web/site/index.html`.
 
 CI (`.github/workflows/android.yml`) puts two kinds of APK on the releases page, both release builds signed with
 the project's key ([Releases](#releases)): a release for each version, and the rolling **main** pre-release (tag
