@@ -86,6 +86,7 @@ target_include_directories(wsdr_pk48 INTERFACE ${FPVDROID_ROOT}/third_party/wifi
 if(NOT ANDROID)
   find_package(Threads REQUIRED)
   add_executable(kp_replay tools/kp_replay.cpp)
+  target_include_directories(kp_replay PRIVATE radio)  # capture_pack.h: the LA words (tools/iq_file.h)
   target_link_libraries(kp_replay PRIVATE fpvdroid_dsp wsdr_pk48)
   target_compile_options(kp_replay PRIVATE -O2 -Wall)
   add_executable(kp_gen tools/kp_gen.cpp)  # a synthetic transmitter: recordings to test with, no hardware
