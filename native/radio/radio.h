@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "bank_holes.h"
 #include "bank_order.h"
 #include "blind_spot_repair.h"
 #include "combine.h"
@@ -188,6 +189,7 @@ private:
     double fs, centre_hz, shift_hz;
     double t_sampled;  // when its last sample was taken (steady clock, s): it came in, less the adapter's shipping
     double gain_db;    // the gain the chip took it at (wifi-sdr's stamp, BankMeta::gain_db; < 0: not known)
+    BankHoles holes;   // its quarters lost on the way, zeros in their place (wifi-sdr BankMeta::holes)
     // It is of the stream tuned to hz at `rate`: not one from before the retune, or the change of rate.
     bool tuned_to(double hz, double rate) const { return std::fabs(centre_hz + shift_hz - hz) <= 1e3 && fs == rate; }
     // As the gain reads a bank of a watch (GainControl::watch, hdz_bank)
@@ -223,7 +225,7 @@ private:
   void measure_snr(const std::vector<cf> &iq, double fs, double centre_hz, double shift_hz, int64_t t_ms);
   void note_combiner(double fs, int64_t t_ms);
   uint64_t lost_samples(uint64_t missing, const Bank &b) const;
-  void demod_for_decoder(uint64_t lost, bool gap, double t_sampled);
+  void demod_for_decoder(const Bank &b, uint64_t lost, bool gap);
 
   // the steps of a scan or a sweep (_steps), each a retune
   void start_steps(std::vector<double> plan);
@@ -324,6 +326,7 @@ private:
   // (path_b(), watch_laid_out()).
   std::vector<cf> _iq, _iqb;
   bool _iqb_fresh = false;    // _iqb is this bank's
+  uint32_t _hole_seed = 1;    // the noise put in a watched bank's holes (watch_laid_out)
   // Blind spot repair: the adapter's DC filter undone, each path's samples by a stage of their own. Its setters
   // are for any thread, the rest is this thread's (blind_spot_repair.h).
   BlindSpotRepair _repair;
