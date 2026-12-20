@@ -686,6 +686,12 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
             s.scale, 1f) { s.scale = it }
         p.addView(sizeRow)
         p.addView(divider(context))
+        // (the section is away while the menu is open: it comes with its figures as the menu closes)
+        p.addView(SettingRow(context, str(R.string.info_detail), str(R.string.info_detail_detail),
+            Segmented(context, InfoDetail.entries.map { str(it.label) }, s.infoDetail.ordinal) { i ->
+                s.infoDetail = InfoDetail.entries[i]
+            }.sized(dpi(240f))))
+        p.addView(divider(context))
         // Set: the value's row under the choice
         val brightnessRows = listOf(divider(context),
             sliderRow(R.string.brightness_value, { str(R.string.percent, percent(s.brightness)) }, 0f, 1f, s.brightness, 1f) { s.brightness = it })
@@ -900,7 +906,7 @@ class MenuView(ctx: Context, private val s: Settings, private val on: Listener) 
         state = new.copy(found = new.found.filter { it.mhz.isFinite() && it.mhz > 0 })   // nothing to tune otherwise
         if (standardChanged && tab == Tab.DVR) dvrPage.sync()
         statusLine.render(state, isOpen)
-        infoLine.render(state, isOpen, s.goggles)
+        infoLine.render(state, isOpen, s.goggles, s.infoDetail)
         if (isOpen) renderBody(state)   // closed, the rest is not on screen: open() catches it up
     }
 
