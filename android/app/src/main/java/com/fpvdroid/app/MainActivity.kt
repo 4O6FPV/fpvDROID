@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -123,7 +124,6 @@ class MainActivity : Activity(), MenuView.Listener, UsbLink.Events {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         settings = Settings(this)
         dvr = DvrControl(engine, Recorder.get(this), settings, ui, finished = { result ->
             if (foreground) {
@@ -224,6 +224,7 @@ class MainActivity : Activity(), MenuView.Listener, UsbLink.Events {
     override fun onStart() {
         super.onStart()
         foreground = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)   // cleared in onStop: why there
         ui.removeCallbacks(closeInBackground)
         ui.removeCallbacks(poll)
         ui.post(poll)
@@ -256,6 +257,9 @@ class MainActivity : Activity(), MenuView.Listener, UsbLink.Events {
 
     override fun onStop() {
         foreground = false
+        // the screen is held on only while the app is on it: on a phone with no lock screen the window counts as
+        // shown while the display sleeps, and the window manager kept its wake lock in the app's name all that time
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         ui.removeCallbacks(poll)
         getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(displayWatch)
         // nobody is watching: no reason to keep two cores decoding
@@ -264,13 +268,20 @@ class MainActivity : Activity(), MenuView.Listener, UsbLink.Events {
             engine.idle()
             mode = Mode.IDLE
         }
-        // ... nor, after a while, to keep the adapter streaming and warm: it is opened again on return
-        if (!testRunning) ui.postDelayed(closeInBackground, BACKGROUND_CLOSE_MS)
+        // ... nor to keep the adapter streaming and warm: it is opened again on return. With the screen off at once,
+        // since nobody comes back to it in a moment; from another app after a while, so that a quick look elsewhere
+        // comes back to the picture without the adapter's few seconds of bring-up.
+        if (!testRunning) {
+            if (getSystemService(PowerManager::class.java)?.isInteractive == false) closeAdapter("the screen is off")
+            else ui.postDelayed(closeInBackground, BACKGROUND_CLOSE_MS)
+        }
         super.onStop()
     }
 
-    private val closeInBackground = Runnable {
-        engine.log("in the background for ${BACKGROUND_CLOSE_MS / 1000} s: closing the adapter")
+    private val closeInBackground = Runnable { closeAdapter("in the background for ${BACKGROUND_CLOSE_MS / 1000} s") }
+
+    private fun closeAdapter(why: String) {
+        engine.log("$why: closing the adapter")
         link.stop()
         mode = null
         wasUp = false
