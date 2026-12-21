@@ -85,6 +85,13 @@ struct PictureInHand {
   }
 };
 
+// A picture's black and white points (PictureOpts::auto_levels; picture_levels.h), in black-to-white units of the
+// sync: 0 at blanking, 1 at 2.5 sync depths above it, as the standard has them. Brightness y is drawn as
+// (y - black) * gain(); the colour as it is.
+struct BlackWhite {
+  float black = 0, white = 1;
+  float gain() const { return 1.f / (white - black); }
+};
 
 struct DecoderStats {
   bool acquiring = true;
@@ -119,6 +126,9 @@ struct DecoderStats {
   uint64_t rows_torn = 0, rows_held = 0;
   // Lines with samples of theirs lost on the way (FrontEnd::lost): not drawn, their rows as they were a frame ago
   uint64_t lines_lost = 0;
+  // The picture's black and white points as it is drawn, and the camera's range as learned (the same, once it is
+  // eased in and while Auto levels is on).
+  BlackWhite levels_drawn, camera_range;
 };
 
 struct DecoderOpts {
@@ -191,6 +201,11 @@ struct PictureOpts {
   // snow. After an idea of tinkerglass's analog mod for DJI Goggles 3 (tinkerglass-org/tinkerglass-mod-analog,
   // AGPL-3.0: the idea only, written anew).
   bool hold_torn : 1 = false;
+  // Auto levels: the picture's black and white points at the camera's range, learned from the picture
+  // (picture_levels.h); off, black at blanking and white at 2.5 sync depths above, as the standard has them. Takes
+  // effect at once: off, the standard's levels from the next line; on, the range as learned so far (learning goes on
+  // only while on), eased in.
+  bool auto_levels : 1 = false;
 };
 
 // Low latency: how many field lines a strip (PictureOpts::strips) holds: ~2 ms of picture, 8 strips a field NTSC,

@@ -23,6 +23,7 @@
 #include "line_separator.h"
 #include "log.h"
 #include "picture_filters.h"
+#include "picture_levels.h"
 #include "rings.h"
 #include "sync_levels.h"
 #include "sync_noise.h"
@@ -49,6 +50,7 @@ public:
       : fs(fs), o(o), picture(picture), levels(fs, o.follow_levels), filter_colour(fs),
         drawer(o.width, fs, filter_colour), sep(fs, o.width, filter_colour), burst(o.hold), filt(fs, o.colour),
         snap(filt), flip(fs), out(o.width, o.fields, std::move(sink), std::move(keep)), torn(fs),
+        pic_levels(fs),
         spare_row(static_cast<size_t>(o.width)), hold(fs, o.coast ? o.coast_s : 0) {
     acq.resize(static_cast<size_t>(fs * kAcqS));
     set_std(o.std_force == 2 ? kPal : kNtsc);
@@ -84,6 +86,8 @@ public:
     s.rows_torn = torn.rows_torn();
     s.rows_held = torn.rows_held();
     s.lines_lost = lines_lost;
+    s.levels_drawn = pic_levels.drawn();
+    s.camera_range = pic_levels.camera();
     if (!acquiring && line_start >= 0) {
       s.grid = line_start;
       s.field = cur_field;
@@ -233,6 +237,8 @@ private:
   // Hold torn lines (PictureOpts::hold_torn): which lines are torn and which rows are held for it (torn_lines.h),
   // and the row a held one is drawn into in place of its own (row_to_draw)
   TornLines torn;
+  // The picture's black and white points, from its own brightness (picture_levels.h), both drawers draw by
+  PictureLevels pic_levels;
   std::vector<uint32_t> spare_row;
   // fpvDROID: re-phase instead of re-acquire. After a jump in the signal (stream restart, a dropped bank)
   // the hsyncs keep coming, one line apart, but outside the PLL's window. A run of them on a steady grid
@@ -458,6 +464,7 @@ private:
     hold.set_std(T);
     out.set_std(s);
     torn.set_std(s);
+    pic_levels.set_std(s);
     filters_change([&] { filt.set_std(s); });
     sep.set_std(s);
     stream_epoch++;
@@ -471,6 +478,7 @@ private:
     const bool held_before = pic.hold_torn;
     pic = picture.load(std::memory_order_relaxed);
     if (pic.hold_torn != held_before) torn.forget();  // (what it kept until now is not the picture's that comes)
+    pic_levels.set_on(pic.auto_levels);
     if (comb == pic.comb) return;
     // The whole-line separator comes on or goes off. The rings hold another kind of sample from here on
     // (filters_change), which no line across the change may be drawn from; and the lines the separator was holding
@@ -628,6 +636,11 @@ private:
     const bool picture = in_picture(l.k);
     if (picture && locked && !own && !hold.holding()) levels.measure(R, ls);
     if (picture && pic.hold_torn) torn.line(l.k, ls, T, levels.sign, {levels.tip, levels.blank});
+    if (picture) {
+      // (without the hold the sync's snr is not measured: such a signal counts as clean while it is not held)
+      const bool clean = !hold.holding() && (!o.hold || snr_now >= PictureLevels::kLearnSnr);
+      pic_levels.line(R, ls, levels.sign, drawn_against(l), locked, clean);
+    }
     if (comb) comb_line(l, picture, locked);
     else if (picture) notch_line(l, locked);
   }
@@ -639,7 +652,8 @@ private:
     l.colour = colour(filt.burst(R, l.ls), locked);
     const LevelPair lv = drawn_against(l);
     const bool beside = std_ == &kPal && was_lost(1);
-    drawer.draw(beside ? spare_row.data() : row_to_draw(l.k), R, l, DrawParams{levels.sign, lv.tip, lv.blank, filt.cdel()});
+    const DrawParams p{levels.sign, lv.tip, lv.blank, filt.cdel()};
+    drawer.draw(beside ? spare_row.data() : row_to_draw(l.k), R, l, p, pic_levels.drawn());
     if (!beside) row_drawn(l.k);
   }
 
@@ -654,7 +668,7 @@ private:
     const int64_t above = l.k - sep.lag();
     if (!in_picture(above)) return;
     if (was_lost(sep.lag())) sep.lost_row(l.field, above);
-    else if (sep.draw(row_to_draw(above))) row_drawn(above);
+    else if (sep.draw(row_to_draw(above), pic_levels.drawn())) row_drawn(above);
   }
 
   // What the burst lock makes of a line's burst (b; none: it was not there to measure): whether the line is in
