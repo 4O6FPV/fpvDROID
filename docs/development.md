@@ -1742,6 +1742,9 @@ stream thread on a Pixel 8 Pro"). `WSDR_WEDGE_KEEP=0` makes every open forget th
 up: by default that is remembered for as long as the app runs, and every open after the first lock-up has the
 chip's own recovery on from its start, where each open used to pay a stream restart for finding out again
 (measured on a Pixel 8 Pro only; on a phone that seldom locks the adapter up this switch is the way back).
+A lock-up the chip's own recovery does not free is freed from the phone, and the log has
+`RX-DMA stall: RX DMA pulsed, interface selected again (libusb 0)` for it: 0 says the phone took the second
+request, and the `banks so far` of the `stream fault` lines after it say whether the stream came back.
 `WSDR_GIVE_UP_S=20` makes the receiver stop 20 s after every open, saying a lock-up did not come free, so that
 the app opens the adapter again: several opens in one run of the app, to see what the later ones do (the app
 takes it for a real one: a watch that had gone from 40 to 20 MS/s before it no longer falls back in that run).
