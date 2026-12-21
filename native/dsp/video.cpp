@@ -14,6 +14,7 @@
 #include "burst_lock.h"
 #include "channel_filter.h"
 #include "deinterlace.h"
+#include "drawn_levels.h"
 #include "field_rhythm.h"
 #include "filter_colour.h"
 #include "half.h"
@@ -35,13 +36,14 @@ namespace kp {
 // ---- the decoder: discriminator output (MHz) in, frames out ---------------------------------------------
 // It finds the sync pulses (a line PLL that freewheels and re-phases, the field starts by the broad pulses' run),
 // which is its own; for the rest it runs the modules: acquisition (acquire.h); the levels the pulses are found by
-// (sync_levels.h); for a weak signal the fold of the lines that holds the grid (line_hold.h), its vertical sync
-// (vert_sync.h) and how noisy its sync is (sync_noise.h); where a field begins when its vertical sync is not found
-// (field_rhythm.h); the sync path, and the luma and colour paths a piece ahead of the pulse tracking into the sample
-// rings (picture_filters.h, rings.h), and as each line ends, its burst (burst_lock.h), the line into a row
-// (line_draw.h; with the comb filter: the whole-line separator in place of those paths, line_separator.h), unless
-// the line is torn and its row held (torn_lines.h), and, as each field ends, the frame (deinterlace.h); with strips
-// (PictureOpts::strips), the frame a strip at a time as the rows come in.
+// (sync_levels.h), and while the signal is noisy the ones the lines are drawn against (drawn_levels.h); for a weak
+// signal the fold of the lines that holds the grid (line_hold.h), its vertical sync (vert_sync.h) and how noisy its
+// sync is (sync_noise.h); where a field begins when its vertical sync is not found (field_rhythm.h); the sync path,
+// and the luma and colour paths a piece ahead of the pulse tracking into the sample rings (picture_filters.h,
+// rings.h), and as each line ends, its burst (burst_lock.h), the line into a row (line_draw.h; with the comb filter:
+// the whole-line separator in place of those paths, line_separator.h), unless the line is torn and its row held
+// (torn_lines.h), and, as each field ends, the frame (deinterlace.h); with strips (PictureOpts::strips), the frame a
+// strip at a time as the rows come in.
 class Decoder {
 public:
   // picture: the switches, which whoever owns the decoder may change at any time (FrontEnd::set_picture)
@@ -237,6 +239,8 @@ private:
   // Hold torn lines (PictureOpts::hold_torn): which lines are torn and which rows are held for it (torn_lines.h),
   // and the row a held one is drawn into in place of its own (row_to_draw)
   TornLines torn;
+  // The levels a noisy signal's lines are drawn against, in place of the sync levels (DecoderOpts::hold)
+  DrawnLevels drawn;
   // The picture's black and white points, from its own brightness (picture_levels.h), both drawers draw by
   PictureLevels pic_levels;
   std::vector<uint32_t> spare_row;
@@ -270,6 +274,7 @@ private:
   LineHold hold;
   VertSync vert;
   SyncNoise noise;
+  std::optional<SyncReading> sync_read;  // what the sync of the line that has just ended showed (end_line)
   // The sync's snr over the last SyncNoise::kEvery lines, as of the last time it was judged (0: not known): what the
   // hold goes by, which has to see the noise rise within a few lines (the colour and the channel filter go by a
   // field's lines)
@@ -340,6 +345,7 @@ private:
       return;
     }
     count_line(locked);
+    sync_read = o.hold ? SyncReading::of(sync_now(), ls, fs, std_->fsc) : std::nullopt;
     LineLevels sync;
     if (!hold.holding()) {  // (held by the fold, the levels are the fold's)
       const float was = levels.tip;
@@ -464,6 +470,7 @@ private:
     hold.set_std(T);
     out.set_std(s);
     torn.set_std(s);
+    drawn.forget();
     pic_levels.set_std(s);
     filters_change([&] { filt.set_std(s); });
     sep.set_std(s);
@@ -545,6 +552,7 @@ private:
     recent_n = recent_locked = recent_pos = 0;
     line_start = -1;
     levels.restart();
+    drawn.restart();
     pending_start.reset();
     rhythm.reset();
     miss_run = stray_run = 0;
@@ -559,28 +567,14 @@ private:
 
   // acquisition: pick polarity + levels + line period from a 60 ms buffer
   void acquire() {
-    float best = 0, bs = 0;
-    LevelPair bl{};
-    for (float sgn : {+1.f, -1.f}) {
-      if (o.force_invert && sgn > 0) continue;
-      const std::optional<PulseScore> ps = score_pulses(acq, acq_n, fs, sgn);
-      if (!ps) continue;
-      KP_LOGD("video acq: sign %+.0f tip %.2f blank %.2f, %zu pulses, score %.2f", sgn, ps->levels.tip,
-              ps->levels.blank, ps->pulses, ps->score);
-      if (ps->score > best) {  // (so some pulses came a line apart: there is a period)
-        best = ps->score;
-        bs = sgn;
-        bl = ps->levels;
-        const double Tus = ps->T_us;
-        if (!o.std_force) {
-          const VideoStd &s = std::fabs(Tus - kNtsc.T_us) < std::fabs(Tus - kPal.T_us) ? kNtsc : kPal;
-          if (&s != std_) set_std(s);
-        }
-        T = Tus * 1e-6 * fs;
-      }
+    const std::optional<PulseLock> p = acquire_by_pulses(acq, acq_n, fs, o.force_invert, o.std_force, std_);
+    if (p) {  // (whatever the score)
+      if (p->std != std_) set_std(*p->std);
+      T = p->T;
     }
-    if (best > 0.3f) {
-      levels.acquired(bs, bl.tip, bl.blank);
+    if (p && p->by.score > 0.3f) {
+      const LevelPair lv = p->by.levels;
+      levels.acquired(p->sign, lv.tip, lv.blank);
       acquiring = false;
       line_start = -1;
       acquisitions++;
@@ -589,17 +583,14 @@ private:
       if (known && std::fabs(T - *known) < 0.25) T = *known;
       else hold.forget_period();
       KP_LOGI("video: acquired, sync %s end, tip %.2f blank %.2f MHz, line %.3f us -> %s, score %.2f",
-              bs > 0 ? "low" : "high", bl.tip, bl.blank, T / fs * 1e6, std_->name, best);
+              p->sign > 0 ? "low" : "high", lv.tip, lv.blank, T / fs * 1e6, std_->name, p->by.score);
     }
     // fpvDROID: a signal too weak for the above is acquired by the fold of its lines (acquire.h)
     if (acquiring && o.hold)
       if (const std::optional<FoldLock> got = acquire_by_fold(acq, acq_n, fs, levels.sign, o.std_force, std_, hold.period()))
         acquired_by_fold(*got);
     if (acquiring) {
-      double sum = 0;  // (every fourth sample: the sync path is a 1 MHz low-pass)
-      size_t k = 0;
-      for (size_t i = 0; i < acq_n; i += 4, k++) sum += acq[i];
-      acq_mean = k ? static_cast<float>(sum / static_cast<double>(k)) : 0.f;
+      acq_mean = stretch_mean(acq, acq_n);
       acq_missed++;
       KP_LOGD("video acq: nothing found; the stretch's mean %+.2f MHz", acq_mean);
     }
@@ -624,25 +615,33 @@ private:
   bool in_picture(int64_t k) const { return k >= 0 && k < std_->window.lines; }
 
   // A line has ended (ls: its start; locked: its hsync was found; own: the levels of its sync, where they are not
-  // the kept ones). Levels are measured on it, then its burst, and it is drawn: through the notch chain, or with
-  // the comb filter through the whole-line separator.
+  // the kept ones). It is measured, then its burst, and it is drawn: through the notch chain, or with the comb filter
+  // through the whole-line separator.
   void render_line(double ls, bool locked, const std::optional<LevelPair> &own) {
     if (cur_field < 0) return;
     LineInfo l;
     l.ls = ls;
     l.k = line_idx - field_line0 - std_->window.first_line;
     l.field = cur_field;
-    l.own = own;
     const bool picture = in_picture(l.k);
     if (picture && locked && !own && !hold.holding()) levels.measure(R, ls);
-    if (picture && pic.hold_torn) torn.line(l.k, ls, T, levels.sign, {levels.tip, levels.blank});
-    if (picture) {
-      // (without the hold the sync's snr is not measured: such a signal counts as clean while it is not held)
-      const bool clean = !hold.holding() && (!o.hold || snr_now >= PictureLevels::kLearnSnr);
-      pic_levels.line(R, ls, levels.sign, drawn_against(l), locked, clean);
-    }
+    l.levels = own.value_or(LevelPair{levels.tip, levels.blank});
+    if (picture) measure_line(l, locked);
     if (comb) comb_line(l, picture, locked);
     else if (picture) notch_line(l, locked);
+  }
+
+  // ... a picture line, for the levels it is drawn against in a noisy signal, for Hold torn lines and for Auto levels.
+  void measure_line(LineInfo &l, bool locked) {
+    if (sync_read) drawn.line(*sync_read, levels.sign, l.levels, hold.holding(), snr_now);
+    if (drawn.in_use()) l.levels = drawn.levels();
+    // (torn by the sync levels, also where the line is drawn against others. Those are no better at it: the same by a
+    // clean replay with fades and noise added, and in field fades more rows held in some frames and fewer in others,
+    // where rows of noise and slipped pieces of the picture were shown that the shrunken sync levels had held.)
+    if (pic.hold_torn) torn.line(l.k, l.ls, T, levels.sign, {levels.tip, levels.blank});
+    // (without the hold the sync's snr is not measured: such a signal counts as clean while it is not held)
+    const bool clean = !hold.holding() && (!o.hold || snr_now >= PictureLevels::kLearnSnr);
+    pic_levels.line(R, l.ls, levels.sign, l.levels, locked, clean);
   }
 
   // ... through the notch chain: its burst out of the colour ring, and the line into its row (line_draw.h). PAL-D
@@ -650,9 +649,8 @@ private:
   // be that line for the next, and its row keeps the picture before, as theirs do.
   void notch_line(LineInfo &l, bool locked) {
     l.colour = colour(filt.burst(R, l.ls), locked);
-    const LevelPair lv = drawn_against(l);
     const bool beside = std_ == &kPal && was_lost(1);
-    const DrawParams p{levels.sign, lv.tip, lv.blank, filt.cdel()};
+    const DrawParams p{levels.sign, l.levels.tip, l.levels.blank, filt.cdel()};
     drawer.draw(beside ? spare_row.data() : row_to_draw(l.k), R, l, p, pic_levels.drawn());
     if (!beside) row_drawn(l.k);
   }
@@ -663,7 +661,7 @@ private:
   // lines after the picture's last bring its last rows.)
   void comb_line(const LineInfo &l, bool picture, bool locked) {
     const LineSeparator::Place at{l.field, l.k, stream_epoch};
-    if (picture) sep.refer(colour(sep.take(R, l.ls, at, levels.sign, drawn_against(l)), locked));
+    if (picture) sep.refer(colour(sep.take(R, l.ls, at, levels.sign, l.levels), locked));
     else sep.pass(at);
     const int64_t above = l.k - sep.lag();
     if (!in_picture(above)) return;
@@ -683,9 +681,6 @@ private:
     if (c.on) c.calm = burst.calm();
     return c;
   }
-
-  // The levels a line is drawn against: its own, where its sync was at other levels than the kept ones.
-  LevelPair drawn_against(const LineInfo &l) const { return l.own.value_or(LevelPair{levels.tip, levels.blank}); }
 
   // Row k of the field being drawn, as pixels; or, where the row is held (Hold torn lines, torn_lines.h), a spare
   // row in its place: the field's own row keeps what the frame before had. The line is drawn all the same, for what
@@ -785,7 +780,8 @@ private:
   // line into the fold, which steers when the signal is weak (line_hold.h). Returns where the next line begins.
   double held_line(double next, bool broad) {
     const SyncSamples s = sync_now();
-    if (noise.line(s, line_start, fs, std_->fsc)) {
+    if (sync_read) {
+      noise.line(*sync_read);
       const float depth = levels.blank - levels.tip;
       if (noise.round()) {
         if (const float snr = noise.snr(depth); snr > 0) {
@@ -817,6 +813,7 @@ private:
     field_line0 = s.line;
     fields_seen++;
     torn.begin_field();
+    drawn.begin_field();
   }
 
   // Is a pulse that begins at edge the third or later of a run of strays a line apart?
