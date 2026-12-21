@@ -1,8 +1,9 @@
 // kp_weak_signal_tests: the decoder on a weak signal made here (ctest: "weak_signal.*"): the hold and its fold,
 // acquisition's two ways with a buffer, a fade, a weak signal from the start, nothing for a moment, a dropout, a
-// block missing, colour in noise, the channel filter and the colour behind it, how noisy a clean signal's sync
-// reads, and a signal upside down (from the start, and only at first). (The colour reference by itself: burst_lock_tests.cpp.)
-// What it shares with kp_decoder_tests (decoder_tests.cpp) is in decoder_tests.h.
+// block missing, colour in noise, PAL's colour when a camera restarts, the channel filter and the colour behind it,
+// how noisy a clean signal's sync reads, and a signal upside down (from the start, and only at first). (The colour
+// reference by itself: burst_lock_tests.cpp.) What it shares with kp_decoder_tests (decoder_tests.cpp) is in
+// decoder_tests.h.
 //
 //   kp_weak_signal_tests              every case; exits 1 if any fails
 //   kp_weak_signal_tests NAME...      those cases alone (--list: their names), as ctest runs them: an entry a case
@@ -476,6 +477,44 @@ static void a_noisy_signal_keeps_its_colour() {
   CHECK(!grey.colour && grey.holding);
 }
 
+// ---------------------------------------------------------------------------------------- PAL, half a turn off
+
+// PAL's colour reference is not held half a turn off the subcarrier (burst_lock.h; the reference by itself:
+// burst_lock_tests.cpp), here in the whole decoder: PAL's colour bars, 0.2 s of nothing but noise, then the bars of
+// a camera switched on (its lines and its subcarrier begin anew, at full strength; the decoder keeps its colour
+// reference through an acquisition of the same standard), with the new subcarrier at each of eight phases against
+// the old (a sample later each time: 80 degrees), through the notch chain and the comb filter: the picture is in
+// colour again, the bars at the colours sent. (Followed line by line, the phases nearest half a turn stayed grey to
+// the signal's end, their bars 56 levels off: a reference half a turn off, the bursts' mean error 1.75 rad.)
+static void pal_colour_comes_back_when_a_camera_restarts() {
+  const Tv &tv = kPalTv;
+  const Signal before = bar_video(tv, 0.4), after = bar_video(tv, 0.6);
+  for (const bool comb : {false, true}) {
+    int grey = 0;
+    double worst = 0;
+    for (size_t k = 0; k < 8; k++) {
+      Signal s = before;
+      Noise noise{0x9e3779b97f4a7c15ull * (k + 1)};
+      for (size_t i = 0; i < static_cast<size_t>(0.2 * kFs) + k; i++)
+        s.d.push_back(0.5f + static_cast<float>(noise.normal2(3.0).first));
+      s.d.insert(s.d.end(), after.d.begin(), after.d.end());
+      const Watched w = watched(s, comb ? kComb : PictureOpts{}, nullptr, DecoderOpts{}, 1e9);
+      const double off = w.pics.empty() ? 255 : bars_off(w.pics.back(), tv);  // (no picture: as far off as can be)
+      const bool one = w.st.colour && off < 4;
+      CHECK(one);
+      grey += !w.st.colour;
+      worst = std::max(worst, off);
+      if (shown(one))
+        std::fprintf(stderr, "  PAL, a camera restarts %zu samples on, comb filter %s: colour %s (burst err %.2f), the "
+                     "bars %.1f off the colours sent, %llu acquisitions\n", k, comb ? "on" : "off",
+                     w.st.colour ? "on" : "OFF", w.st.burst_err, off, (unsigned long long)w.st.acquisitions);
+    }
+    if (shown(grey == 0))
+      std::fprintf(stderr, "  PAL, comb filter %s: %d of 8 restarts left without colour, the bars at most %.1f off\n",
+                   comb ? "on" : "off", grey, worst);
+  }
+}
+
 // ---------------------------------------------------------------------------------------- the channel filter
 
 // The signal on its carrier, as the adapter gives it: FM with the discriminator's output as its frequency, the
@@ -863,6 +902,7 @@ static const TestCase kCases[] = {
     KP_CASE(a_block_missing_from_a_weak_signal),
     KP_CASE(a_clean_signal_reads_clean),
     KP_CASE(a_noisy_signal_keeps_its_colour),
+    KP_CASE(pal_colour_comes_back_when_a_camera_restarts),
     KP_CASE(a_noisy_signal_gets_a_channel_filter),
     KP_CASE(a_weak_signal_under_its_tuning_is_acquired),
     KP_CASE(the_filter_takes_of_a_colour_by_its_brightness),

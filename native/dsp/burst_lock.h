@@ -45,6 +45,25 @@
 // PAL's), well inside what line by line pulls back from and far over what two crystals give (some tens of ppm
 // each). That is all that bounds it where bursts are followed line by line through noise (PAL, or without the
 // hold).
+//
+// PAL: the reference follows two lines' bursts at a time. Which of its two bursts a line has is read from the side
+// of the reference the burst lies on, which is right within 45 degrees of the subcarrier. Followed line by line by
+// that reading, the burst's error taken 45 degrees back from where it lies, a reference within 45 degrees of half a
+// turn off is held there: each line is taken for the other kind, its burst found 90 degrees off, one way and the
+// other by turns, and the steps cancel. The errors are too large for the colour killer and every V switch is read
+// wrong. That is one phase in four, and the reference is anywhere against the subcarrier when a signal comes up at
+// full strength whose bursts were not there to follow: a camera or a transmitter switched on (a battery changed),
+// another one on the channel. (A re-acquisition of the same standard keeps the reference.) 7 of 32 such restarts of
+// the test signal stayed grey; noise shakes the loop out of it, so a signal 20 dB over the noise was grey for a third
+// of a second on average, one at 30 dB and over for as long as it lasted.
+// But a line's burst and the one before it lie either side of the subcarrier, whatever the reference: their sum is
+// on the subcarrier, so following it leaves a reference half a turn off at once, and only a reference that is right
+// is held. The V switch is still read line by line. Each burst is in two such sums, so the reference follows them by
+// kPairStep, half of a line's own kEachStep (a fifth): by a fifth the reference's noise rose a quarter over line by
+// line's (0.23 rad rms against 0.19 with 0.4 rad of noise on each burst); by a tenth it is a little less (0.17), and
+// the colour lasts further into the noise (with 0.6 rad, grey for 48 % of the lines where line by line was for 59 %).
+// Colour is back within 10 lines of a jump of the subcarrier.
+// A line whose last burst was not the line before's (none measured, or the start) is followed by itself as before.
 #pragma once
 #include <algorithm>
 #include <complex>
@@ -132,6 +151,10 @@ private:
   static constexpr int kLines = 128, kMin = 32;
   static constexpr float kOn = 0.4f, kOff = 0.25f;
   static constexpr double kStep = 0.05, kDrift = 0.0005;
+  // Line by line (Way::each, Way::cut): the reference follows each burst by kEachStep of its error, and its drift by
+  // kEachDrift of it; PAL's two lines' bursts together (see the top) by half of each.
+  static constexpr double kEachStep = 0.2, kEachDrift = 0.01;
+  static constexpr double kPairStep = kEachStep / 2, kPairDrift = kEachDrift / 2;
   static constexpr double kDriftMost = 0.3;  // rad a line: 750 Hz off the nominal subcarrier (see the top)
   static constexpr int kFade = 12000;        // lines (3/4 s): a mean without the bursts for longer is no fade
   static constexpr float kNoise = 0.3f;
@@ -189,14 +212,15 @@ private:
     _dphi = std::clamp(_dphi + e / lines, -kDriftMost, kDriftMost);
   }
   bool follow_mean(std::complex<float> b, float mag, float nv, double pred, int64_t line);
-  void note(int64_t line, float mag, float e);
+  void note(int64_t line, std::complex<float> d, float mag, float e);
   bool killer(bool ok);
 
   bool _can_average;
   bool _pal = false;
   NoisyLatch _noise{kSnrOff, kSnrOn};  // the sync is too noisy for a line's burst
   double _phase = 0, _dphi = 0;  // the reference phase (rad) and its drift per line
-  int64_t _last_line = -1;       // the line of the last burst (-1: none yet)
+  int64_t _last_line = -1;       // the line of the last burst (-1: none yet) ...
+  std::complex<float> _last_d{};  // ... and that burst, against the reference predicted for its line
   float _mag = 0, _err = 1;      // the bursts' amplitude (MHz) and mean |phase error| (rad), smoothed
   float _size = 0;
   float _snr = 0;                // the sync's snr lately (0: not known)
