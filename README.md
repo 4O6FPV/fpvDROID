@@ -14,20 +14,15 @@ Glass to glass latency, measured with a 240fps camera:
 ## What you need
 
 - A phone with Android 10 or later and a USB-C port that does USB 3.
-- A USB 3 Wi-Fi adapter with the Realtek RTL8812BU chip. A cheap generic one works: fpvDROID is developed with
-  [this Comfast one from AliExpress](https://www.aliexpress.com/item/1005007123363018.html) (antenna version).
+- A USB 3 Wi-Fi adapter with the Realtek RTL8812BU chip.
 - A USB 3 OTG adapter or cable between the two. Video needs USB 3, and the app tells you when the link is only USB 2.
 
-The app accepts an adapter that reports Realtek's own USB ID for the chip (`0bda:b812`), as the Comfast does, or
+The app accepts any wifi adapter that reports Realtek's own USB ID for the chip (`0bda:b812`), as most generic adapters do, or
 one of TP-Link's Archer T4U v3, T3U, T3U Plus and T5U Plus. The two T3U models and the T5U Plus are untested so far.
 Reports are welcome.
 
-fpvDROID has been tested on a Pixel 8 Pro, a Pixel 7a and an LG G7+. The adapter takes the phone's USB-C port, so the
-phone cannot charge by cable while you watch.
-
-It shows analog video and HDZero. HDZero support is new: it is kepyur's decoder, and in fpvDROID it has so far been
-tried on one phone (a Pixel 8 Pro) with a real VTX. DJI and Walksnail signals appear on the Spectrum tab, but the app
-cannot decode them.
+I'd recommend the TP-Link Archer T4U if possible since it's antennas are connected via ufl connectors so the antennas
+can be upgraded fairly easily.
 
 ## Install
 
