@@ -58,11 +58,6 @@ class MainActivityScenariosTest : AppHarness() {
         assertEquals(app.resources.displayMetrics.density, activity.resources.displayMetrics.density)
     }
 
-    /** The engine calls that change something, since the last [FakeEngine.clearCalls]. */
-    private fun changes() = fake.radioCalls().filter { it.name !in setOf("setSurface", "redraw", "superspeed", "setPreview") }
-
-    private fun assertChanges(vararg expected: Call) = assertEquals(expected.toList(), changes())
-
     private fun call(name: String, vararg args: Any?) = Call(name, args.toList())
     private fun rateCall(rate: SampleRate) = call("setWatchRate", rate.rateSel, rate.fallsBack)
 
@@ -327,6 +322,7 @@ class MainActivityScenariosTest : AppHarness() {
         assertTrue("on unless it was set", savedSettings().autoLevels)
         assertTrue("on unless it was set", savedSettings().noiseFilter)
         assertTrue("on unless it was set", savedSettings().weakSignal)
+        click(control(R.string.system_analog))   // the section opened
         fake.clearCalls()
         click(control(R.string.comb_filter))    // off
         assertChanges(call("setPicture", asInstalled.copy(comb = false)))
@@ -386,6 +382,7 @@ class MainActivityScenariosTest : AppHarness() {
         running()
         assertEquals("on unless it was set", true, fake.osdShown)
         showTab(R.string.tab_picture)
+        click(control(R.string.system_hdzero))   // the section opened
         click(control(R.string.hdzero_osd))
         assertEquals(false, fake.osdShown)
         assertFalse(savedSettings().osd)
@@ -399,6 +396,7 @@ class MainActivityScenariosTest : AppHarness() {
         running()
         assertEquals("on unless it was set", true, fake.hdzHide)
         showTab(R.string.tab_picture)
+        click(control(R.string.system_hdzero))   // the section opened
         click(control(R.string.hdzero_hide))
         assertEquals(false, fake.hdzHide)
         assertFalse(savedSettings().hdzHide)
