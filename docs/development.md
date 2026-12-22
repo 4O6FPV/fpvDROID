@@ -152,7 +152,17 @@ it, a picture that has stopped), full size or in the preview, colour bars show t
   differ by no more than noise. So edges, grass and OSD text stay. MEASURED (2026-12-22, LG G7, `kp_replay --comb
   --smooth --hold-torn --auto-levels` on a Cortex-A75, five rounds by turns, ms of decode() per second of video): on a
   noisy signal (26 dB CNR) 401 -> 457 (+14 %), on a clean one 386 -> 404 (+5 %); with the comb in 32-bit floats,
-  noisy, 519 -> 603 (+16 %). Two more are about the delay itself. **Max screen Hz**
+  noisy, 519 -> 603 (+16 %). **Weak signal recovery** (on by default, no delay; `PictureOpts::follow_carrier`,
+  `native/dsp/carrier_track.h`) works while the channel filter is in, on a signal under some 15 dB. An FM discriminator
+  loses a carrier that is less than 10 dB over the noise in its band; this follows the carrier by what the line in hand
+  and the lines before say of it, turns the signal back by that, and gives the discriminator only what is left,
+  through a narrower filter. Shapes and lines come out of the static, down to about 0 dB. Between 6 and 9 dB fine
+  detail goes with the noise: OSD letters keep two thirds of their contrast. It leaves off where there is no carrier at
+  all, so that a signal that went is seen to be gone, and says which stretches of a line are noise more than signal,
+  for Hold torn lines. MEASURED (2026-12-22, LG G7, 40 MS/s, ms of demod() per second of signal on a Cortex-A75,
+  switch off and on by turns): 200 -> 525 in a deep fade, 182 -> 418 at 5 dB, 143 on a strong signal either way, where
+  it is not at work. So demodulating has a thread of its own (`native/radio/analog_watch.h`): in a deep fade without
+  end, as the app runs it, that thread is 71 % busy, decoding 64 % and combining 29 %, and nothing is dropped. Two more are about the delay itself. **Max screen Hz**
   (on by default) holds the display in its fastest mode while the app is in front, with or without a picture
   (Battery Saver, heat and the phone's own refresh-rate setting can still cap it), and says under it what rate
   the screen runs at; off, the display is asked for the camera's field rate, which suits a screen that has such a
@@ -176,8 +186,8 @@ it, a picture that has stopped), full size or in the preview, colour bars show t
   never falls back), diversity (Combine, the default:
   both antennas combined, fit two, though a missing one drops out by itself, by the weights with the most signal for
   the noise, part of which the adapter's USB 3 link puts on both alike and is taken off
-  (`native/radio/antenna_weights.h`); on an LG G7's fast core it takes 28 % of the core at 40 MS/s, beside the
-  demodulator's 16 to 22 on the same thread. Best: the cleaner antenna alone at a time, judged on an eighth of each
+  (`native/radio/antenna_weights.h`); on an LG G7's fast core it takes 28 % of the core at 40 MS/s, on a thread of its
+  own beside the demodulator's and the decoder's. Best: the cleaner antenna alone at a time, judged on an eighth of each
   1024 samples, changing over when the other's SNR is 1.5 dB better with each counted up to 15 dB, the carrier's
   phase carried through the change; the combiner's own work is about a third of Combine's (`kp_combiner_tests
   --time`), and path B is still read for its level (the gain). With Blind spot repair at work both paths are read and
@@ -1645,8 +1655,11 @@ On screen: the OSD pill (channel, frequency, SNR, decode → screen latency) can
 
 ## Layout
 
-- `native/dsp/` — video decoder (`video.cpp`: sync, fields; the FM discriminator, acquisition, the sync levels, when
-  each line begins (`line_clock.cpp`: its hsync's own edge, and how far the grid of lines goes to it), the
+- `native/dsp/` — video decoder: a front end of two halves (`front_end.cpp`), from the stream to the discriminator's
+  output (`demod.cpp`, `discriminator.cpp`), with a weak signal's carrier followed ahead of that (`carrier_track.cpp`,
+  by the lines before: `carrier_lines.cpp`; how strong it is: `carrier_strength.cpp`), and from there to pictures
+  (`video.cpp`: sync, fields; acquisition, the sync levels, when each line begins (`line_clock.cpp`: its
+  hsync's own edge, and how far the grid of lines goes to it), the
   hold for a weak signal (`line_hold.cpp`: its lines carried by a fold of them, at their own steady period,
   `held_clock.h`) and its
   channel filter (and the colour evened out behind that filter), the levels a noisy
@@ -1664,7 +1677,8 @@ On screen: the OSD pill (channel, frequency, SNR, decode → screen latency) can
   DJI, HDZero and other digital signals told apart (`digital.cpp`), the Wi-Fi networks it marks (`wifi.cpp`). No
   hardware. `native/dsp/hdz/`: kepyur's HDZero decoder ([HDZero](#hdzero)).
 - `native/radio/` — the adapter (wifi-sdr `Receiver`) + a DSP thread: scan, watch, sweep, stream test; an analog
-  watch's banks, from both antennas to the decode thread (`radio_watch.cpp`); the gain, whose it is and how a change
+  watch's banks, both antennas made one stream (`radio_watch.cpp`), and that through the demod thread and the decode
+  thread to pictures (`analog_watch.cpp`, its queues `analog_queue.h`); the gain, whose it is and how a change
   reaches the chip (`gain_control.cpp`), and an analog watch's Auto rule (`analog_gain.cpp`); antenna
   combining (`combine.cpp`, in 16-bit floats `combine_half.h`, on a bank's words as `bank_paths.h` reads them; its
   weights, where part of the two antennas' noise is shared, `antenna_weights.cpp`); when 40 MS/s gives way to 20
@@ -1854,9 +1868,9 @@ moves the app to another of its groups of cores, which it does when the app leav
 returns, and while the app is not in front its group has the slow cores only. So each thread looks once a
 second whether it still has its cores and asks for them again when Android has changed them. The log then says
 `dsp thread on cores 4,5,6,7 again (the OS had it on 0-7)` (or, once, `dsp thread on cores 4,5,6,7: Invalid
-argument (the OS has it on 0-3)` while the app is not in front), and the status counts the times the DSP and
-decode threads got their cores back as `cores put back` (`"cores_back"`): as a rule two for a trip out of the
-app and back within the 30 s the adapter stays open, one a thread (more where Android brings the app back in two
+argument (the OS has it on 0-3)` while the app is not in front), and the status counts the times the DSP,
+demod and decode threads got their cores back as `cores put back` (`"cores_back"`): as a rule three for a trip out of
+the app and back within the 30 s the adapter stays open, one a thread (more where Android brings the app back in two
 moves and a look falls between them; fewer on a kernel that gives the cores back itself, Linux from 6.2 on, when
 a thread did not look while they were gone). An HDZero watch's own threads do the same and count theirs in that
 watch's `re-pins`, with the times its pinned front end was put back on its core.

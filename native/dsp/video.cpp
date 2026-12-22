@@ -10,15 +10,14 @@
 #include <utility>
 
 #include "acquire.h"
+#include "analog_decoder.h"
 #include "biquad.h"
 #include "burst_lock.h"
-#include "channel_filter.h"
 #include "deinterlace.h"
 #include "drawn_levels.h"
 #include "field_rhythm.h"
 #include "filter_colour.h"
 #include "half.h"
-#include "half_demod.h"
 #include "line_clock.h"
 #include "line_draw.h"
 #include "line_hold.h"
@@ -46,9 +45,8 @@ namespace kp {
 // (burst_lock.h), the line into a row (line_draw.h; with the comb filter: the whole-line separator in place of those
 // paths, line_separator.h), unless the line is torn and its row held (torn_lines.h), and, as each field ends, the
 // frame (deinterlace.h); with strips (PictureOpts::strips), the frame a strip at a time as the rows come in.
-class Decoder {
+class Decoder final : public AnalogDecoder {
 public:
-  // picture: the switches, which whoever owns the decoder may change at any time (FrontEnd::set_picture)
   Decoder(double fs, FrameSink sink, PictureKeeper keep, const DecoderOpts &o,
           const std::atomic<PictureOpts> &picture)
       : fs(fs), o(o), picture(picture), levels(fs, o.follow_levels), filter_colour(fs),
@@ -62,7 +60,7 @@ public:
     refresh_switches();
   }
 
-  DecoderStats stats() const {
+  DecoderStats stats() const override {
     DecoderStats s;
     s.acquiring = acquiring;
     s.sign = levels.sign;
@@ -101,15 +99,14 @@ public:
     return s;
   }
 
-  // There is a line grid to run on over samples lost (lost()): not while acquiring.
-  bool has_grid() const { return !acquiring; }
-  // The sync as the front end's channel filter steers by it (channel_filter.h).
-  ChannelFilter::Sync sync() const {
+  bool has_grid() const override { return !acquiring; }
+  double period() const override { return acquiring ? 0 : T; }
+  ChannelFilter::Sync sync() const override {
     return {acquiring, sync_snr(), levels.tip, levels.blank, depth_ref, levels.sign, acq_missed, acq_mean};
   }
-  // ... and that filter as the samples about to come went through it (FrontEnd::decode, ahead of each block): what
-  // it took of the colour is given back, unless that is switched off (DecoderOpts::filter_colour).
-  void filtered_by(ChannelFilter::Shape f) { filter_colour.set_filter(o.filter_colour ? f : ChannelFilter::Shape{}); }
+  void filtered_by(ChannelFilter::Shape f) override {
+    filter_colour.set_filter(o.filter_colour ? f : ChannelFilter::Shape{});
+  }
 
   // A block of discriminator output, MHz.
   // Each piece of up to kPiece samples goes through in two passes. First the filters, over the whole piece
@@ -123,10 +120,11 @@ public:
   // (fpvDROID had the luma and colour paths follow behind the tracking, in runs between its events, and the sync
   // path in a loop of its own; one pass ahead of it, the sync path's low-pass in a spare lane, is kepyur's,
   // gilankpam/kepyur 3c9f51d.)
-  // t_end: when the block's last sample was taken (steady clock, s; 0: not known), for the frames' LineTimes.
-  void push_block(const float *d, size_t cnt, double t_end) {
+  void push_block(const Demodulated &b, size_t from, size_t to) override {
+    const float *d = b.d.data() + from;
+    size_t cnt = to - from;
     blk_end = n + cnt;
-    blk_t = t_end;
+    blk_t = b.t_end != 0 ? b.t_end - static_cast<double>(b.d.size() - to) / fs : 0;  // (for the frames' LineTimes)
     float mb[kPiece];  // the sync path
     while (cnt > 0) {
       const size_t pn = std::min(cnt, kPiece);
@@ -135,7 +133,7 @@ public:
       snap = filt;
       snap_at = n;
       piece_rings = rings_due(pn);
-      if (pic.hold_torn) torn.keep(n, d, pn);
+      if (pic.hold_torn) torn.keep(n, b, to - cnt, pn);
       filt.run(R, d, pn, mb, comb, piece_rings);
       if (o.hold && piece_rings) sync_ring.put(n, mb, pn);
       // (forced upside down, there is no other way up to acquire it)
@@ -150,12 +148,12 @@ public:
     }
   }
 
-  // fpvDROID: cnt samples of the stream were lost before the next block (FrontEnd::lost). The tracking moves on past
+  // fpvDROID: cnt samples of the stream were lost before the next ones (Demodulated::cut, holes). The tracking moves on past
   // them: the line in hand and every line after it that ends inside them end on the grid, at its period, as lost
   // lines (lost_line), and the fields begin by their rhythm; so do the lines the hole cuts into, as they end. The
   // rings keep nothing of the hole (its places in them are left as they were: only lost lines would read them). While
   // acquiring there is no grid to keep: the stream is taken joined over the hole, as it comes.
-  void lost(uint64_t cnt) {
+  void lost(uint64_t cnt) override {
     if (cnt == 0) return;
     stream_epoch++;  // (no line is combed with one on the other side of the hole)
     if (acquiring) return;
@@ -879,99 +877,9 @@ private:
   }
 };
 
-// ---- front end: its two halves made, and decode()'s (demod()'s is in demod.cpp) --------------------------
-FrontEnd::FrontEnd(double fs_in, double shift_hz, FrameSink sink, const DecoderOpts &o, const PictureOpts &p,
-                   PictureKeeper keep)
-    : _fs_in(fs_in), _fs_out(fs_in >= 40e6 ? fs_in / 2 : fs_in), _decimate(fs_in >= 40e6), _picture(p) {
-  for (int i = 0; i < kHb; i++) {
-    const int k = i - kHb / 2;
-    const double w = 0.5 - 0.5 * std::cos(2 * M_PI * (i + 0.5) / kHb);
-    _h[i] = k == 0 ? 0.5f : static_cast<float>(std::sin(M_PI * k / 2) / (M_PI * k) * w);
-  }
-  const bool in16 = o.half_floats && half::cpu_has_fp16();  // (DecoderOpts::half_floats)
-  if (_decimate) {  // (a chunk's outputs, the halfband's reach or the channel filter's room, a pass's overrun)
-    for (auto *v : {&_er, &_ei, &_cr, &_ci, &_yr, &_yi}) v->assign(kTab / 2 + 2 * kHb + 4 * kHbGroups, 0.f);
-  } else {
-    _wr.assign(kHb + kTab, 0.f);
-    _wi.assign(kHb + kTab, 0.f);
-  }
-  _dec = new Decoder(_fs_out, std::move(sink), std::move(keep), o, _picture);
-  // (the filter goes by the hold's measure of the sync's noise: without the hold there is none)
-  if (o.channel_filter && o.hold) _chan = new ChannelFilter(_fs_out, fs_in, shift_hz, o.channel_filter_in, in16);
-#if defined(__aarch64__)
-  if (in16 && _decimate) _half_demod = new HalfDemod(_h, _chan);
-#endif
-  _half = _half_demod || (_chan && in16);
-  KP_LOGI("video: the %s in %s floats",
-          !_half         ? "front end"
-          : !_half_demod ? "front end's channel filter"
-          : _chan        ? "front end's mixer, halfband, channel filter and discriminator"
-                         : "front end's mixer, halfband and discriminator",
-          _half ? "16-bit" : "32-bit");
-  set_shift(shift_hz);
-}
-
-FrontEnd::~FrontEnd() {
-  delete _half_demod;
-  delete _chan;
-  delete _dec;
-}
-
-DecoderStats FrontEnd::stats() const {
-  DecoderStats s = _dec->stats();
-  if (_chan) {
-    s.filter_mhz = _chan->width();
-    s.filter_centre = _chan->in_use().centre;
-    s.filter_changes = _chan->changes();
-  }
-  return s;
-}
-
-void FrontEnd::decode(const std::vector<float> &d, double t_end) { decode(d, t_end, {}); }
-
-void FrontEnd::decode(const std::vector<float> &d, double t_end, std::span<const Stretch> lost_in) {
-  size_t at = 0;  // d decoded up to here
-  const auto decode_to = [&](size_t to) {
-    if (to <= at) return;
-    // (the filter demod() has in use now: this block's, or with the two halves on two threads that of a block
-    // a moment after it, which matters to a few lines' colour when the filter changes)
-    if (_chan) _dec->filtered_by(_chan->in_use());
-    _dec->push_block(d.data() + at, to - at, t_end != 0 ? t_end - static_cast<double>(d.size() - to) / _fs_out : 0);
-    if (_chan) _chan->steer(_dec->sync(), static_cast<double>(to - at) / _fs_out);
-    at = to;
-  };
-  // (While it acquires, the decoder has no grid to run on over a stretch and would join over it: taken as it comes,
-  // what fills it keeps the stream's timing, which the acquisition goes by. With a bank in 37 holed, joined over
-  // the holes a weak signal took a quarter of a second longer to acquire: kp_replay --holes on ant-155036.)
-  const auto lose = [&](Stretch s) {
-    const size_t from = std::max(s.from, at), to = std::min(s.to, d.size());  // (within d, after the one before)
-    if (from >= to) return;
-    decode_to(from);
-    if (!_dec->has_grid()) return;  // (decoded with what comes after it)
-    _dec->lost(to - from);
-    at = to;
-  };
-  lose({0, std::exchange(_lost_ahead, 0)});
-  for (const Stretch &s : lost_in) {
-    lose(s);
-    if (s.to > d.size()) _lost_ahead = s.to - d.size();
-  }
-  decode_to(d.size());
-}
-
-// At 40 MS/s output j's halfband window is the input's 2j - 22 to 2j (from where the stream's first window began, 0 or
-// 1): a sample reaches from its own half place to kHb / 2 outputs after it. The channel filter's window is the
-// kHistory outputs before each and the output itself, the discriminator's the one before.
-FrontEnd::Stretch FrontEnd::reached(size_t from, size_t to) const {
-  const size_t k = _decimate ? 2 : 1;
-  return {from / k, (to + k - 1) / k + (_decimate ? kHb / 2 : 0) + (_chan ? ChannelFilter::kHistory : 0) + 1};
-}
-
-void FrontEnd::lost(uint64_t n) { _dec->lost(n); }
-
-void FrontEnd::feed(const cf *xs, size_t n) {
-  demod(xs, n, _dbuf);
-  decode(_dbuf);
+std::unique_ptr<AnalogDecoder> AnalogDecoder::make(double fs, FrameSink sink, PictureKeeper keep, const DecoderOpts &o,
+                                                   const std::atomic<PictureOpts> &picture) {
+  return std::make_unique<Decoder>(fs, std::move(sink), std::move(keep), o, picture);
 }
 
 }  // namespace kp
