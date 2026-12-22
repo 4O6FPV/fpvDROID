@@ -69,7 +69,7 @@ if(FPVDROID_RADIO)
   endif()
   # web/CMakeLists.txt lists the same sources
   set(FPVDROID_RADIO_SOURCES radio/radio.cpp radio/radio_hdz.cpp radio/radio_status.cpp radio/radio_watch.cpp
-      radio/analog_gain.cpp radio/blind_spot_repair.cpp radio/combine.cpp
+      radio/analog_gain.cpp radio/blind_spot_repair.cpp radio/antenna_weights.cpp radio/combine.cpp
       radio/fallback_policy.cpp radio/frame_gate.cpp radio/gain_control.cpp radio/hdz_scan.cpp radio/hdz_watch.cpp
       radio/osd_draw.cpp radio/pilots.cpp radio/recording.cpp radio/scan.cpp radio/steps.cpp radio/sweep.cpp
       radio/thread_placement.cpp)
@@ -138,11 +138,17 @@ if(NOT ANDROID)
   target_compile_options(kp_radio_tests PRIVATE -O2 -Wall -Wextra)
   add_test(NAME radio COMMAND kp_radio_tests)
   # ... and its two-antenna combiner, from the banks' words
-  add_executable(kp_combiner_tests tests/combiner_tests.cpp radio/combine.cpp radio/analog_gain.cpp)
+  add_executable(kp_combiner_tests tests/combiner_tests.cpp radio/antenna_weights.cpp radio/combine.cpp radio/analog_gain.cpp)
   target_include_directories(kp_combiner_tests PRIVATE radio)
   target_link_libraries(kp_combiner_tests PRIVATE fpvdroid_dsp wsdr_pk48)
   target_compile_options(kp_combiner_tests PRIVATE -O2 -Wall -Wextra)
   kp_case_tests(combiner kp_combiner_tests)
+  # ... and its weights where part of the antennas' noise is shared (what the two share: tests/combiner_tests.h)
+  add_executable(kp_antenna_weights_tests tests/antenna_weights_tests.cpp radio/antenna_weights.cpp radio/combine.cpp)
+  target_include_directories(kp_antenna_weights_tests PRIVATE radio)
+  target_link_libraries(kp_antenna_weights_tests PRIVATE fpvdroid_dsp)
+  target_compile_options(kp_antenna_weights_tests PRIVATE -O2 -Wall -Wextra)
+  kp_case_tests(antenna_weights kp_antenna_weights_tests)
   # the analog Auto gain's rule on level traces, through a model of the receiver's limiter
   add_executable(kp_gain_tests tests/gain_tests.cpp radio/analog_gain.cpp radio/gain_control.cpp)
   target_include_directories(kp_gain_tests PRIVATE radio)
