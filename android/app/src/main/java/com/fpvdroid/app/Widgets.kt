@@ -28,7 +28,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import kotlin.math.abs
-import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -60,19 +59,8 @@ object Skin {
 }
 
 /**
- * How much larger than on a phone everything is drawn on [screen]: 1 on a phone; on a tablet, as much as has the
- * menu, laid out as on a phone ([MenuView.HEIGHT_DP] high and no narrower than [MenuView.LEAST_WIDTH_DP]), fill it
- * with some room above and below, up to twice. (From Piroman1200/Analog-SDR-FPV PR 144.)
- */
-fun uiScale(screen: Configuration): Float = min(
-    (screen.smallestScreenWidthDp - 32f) / MenuView.HEIGHT_DP,
-    max(screen.screenWidthDp, screen.screenHeightDp) / MenuView.LEAST_WIDTH_DP,
-).coerceIn(1f, 2f)
-
-/**
  * Draws what this activity shows [uiScale] times larger, by raising its density: every dp and sp in it is then so
- * much larger, the words' and the dialogs' too, and a tablet shows the phone's menu larger rather than a phone-sized
- * one in the middle of its screen. On a phone nothing is changed. It has to be called from the activity's
+ * much larger, the words' and the dialogs' too. On a phone nothing is changed. It has to be called from the activity's
  * attachBaseContext (later, its sizes have been read), and the scale is then that for as long as the activity lives.
  */
 fun ContextThemeWrapper.drawLargerOnATablet() {
@@ -199,6 +187,8 @@ class PreviewTile(ctx: Context) : View(ctx) {
     private val box = RectF()
     /** Its corners' radius: the rail's less the rail's padding, so that the two curves run side by side. */
     val radius: Float get() = dp(RADIUS_DP)
+    /** How much larger than on a phone the button's sign is (the menu sets it with the preview's size). */
+    var signScale = 1f
 
     init {
         isClickable = true
@@ -216,7 +206,8 @@ class PreviewTile(ctx: Context) : View(ctx) {
         paint.color = Color.argb(46, 255, 255, 255)
         box.set(half, half, w - half, h - half)
         c.drawRoundRect(box, radius - half, radius - half, paint)
-        // bottom right, on a dark disc: four corners of a square pointing out
+        // bottom right, on a dark disc: four corners of a square pointing out; larger with the preview, from its corner
+        c.scale(signScale, signScale, w, h)
         val r = dp(13f)
         val cx = w - dp(8f) - r
         val cy = h - dp(8f) - r
