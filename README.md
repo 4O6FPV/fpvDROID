@@ -11,7 +11,7 @@ Glass to glass latency, measured with a 240fps camera:
 
 ![The Channel tab, with the live picture in the preview at the bottom left](https://github.com/user-attachments/assets/a175d529-f10b-40aa-983b-96862a584aec)
 
-- **[Analog](#analog)** in colour, NTSC and PAL, with a decoder that hangs on to weak signals
+- **[Analog](#analog)** in colour, NTSC and PAL, with lots of signal cleanup tricks
 - **[HDZero](#hdzero)** with the OSD, up to 90fps or 1080p
 - **[Spectrum analyser](#spectrum)** that names the DJI, HDZero and Wi-Fi signals around you
 - **[Diversity](#diversity)** using both of the adapter's antennas
@@ -173,16 +173,11 @@ kepyur has since taken fpvDROID's analog decoder and its low-latency drawing, so
 
 ## Credits
 
-- [kepyur](https://github.com/gilankpam/kepyur) is the app fpvDROID is forked from, and the source of its HDZero
-  decoder.
+- [kepyur](https://github.com/gilankpam/kepyur) is the app fpvDROID is forked from.
 - [hdzero-goggle](https://github.com/hd-zero/hdzero-goggle) is the source of the OSD font (MIT:
   [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)) and of the OSD's layout.
-- [Play RX](https://github.com/scerstt/PlayRX), a Windows receiver built on kepyur, is the source of Smooth
-  lines, combining the two antennas, tuning beside the channel and sturdier USB streaming.
 - [wifi-sdr](https://github.com/snokvist/wifi-sdr) and [devourer](https://github.com/OpenIPC/devourer) make the
   adapter deliver raw radio samples.
-- [FPVDesktopWiFiReceiver](https://github.com/Pwn3dP4nd4/FPVDesktopWiFiReceiver) is the source of the digital
-  signal detector and of the idea for the Wi-Fi marks.
 
 ## Building
 
