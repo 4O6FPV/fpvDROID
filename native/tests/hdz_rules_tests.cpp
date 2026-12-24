@@ -506,10 +506,12 @@ static void a_symbol_told_by_what_was_sent() {
   const auto unheard = tell(as_header, Sequence::Fill, false);
   CHECK(unheard.lost && unheard.picture);
   CHECK(header(Sequence::None, Sequence::None, as_header) == 13);
-  CHECK(tell(as_picture, Sequence::None).picture);
+  const auto by_lie = tell(as_picture, Sequence::None);
+  CHECK(by_lie.picture && !by_lie.exact);
   // the sync: by what was sent from here on, its header's end by its place alone (no 13 in a row lie as its kind)
   CHECK(header(Sequence::Sync, Sequence::Fill, as_picture) == 13);
-  CHECK(!tell(as_picture, Sequence::Fill).picture && !cells(as_picture) && !k.doubtful(as_picture, false));
+  const auto by_sent = tell(as_picture, Sequence::Fill);
+  CHECK(!by_sent.picture && by_sent.exact && !cells(as_picture) && !k.doubtful(as_picture, false));
   CHECK(tell(as_header, Sequence::None).picture && cells(as_header) && !k.doubtful(as_header, true));
   const auto faint = tell(as_picture, Sequence::Fill, false), gone = tell(as_header, Sequence::None, false);
   CHECK(!faint.lost && !faint.picture && gone.lost && gone.picture);

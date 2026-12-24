@@ -192,7 +192,7 @@ its low band unlocked).
 | 1080p30 | 1440 × 1080 at 30 fps |
 
 - The app works out the mode by itself and says it on the status line. 540p60 has been checked only on
-  a recording of a real VTX, and 960x720p60 not on a real one at all, so reports are welcome.
+  a recording of a real VTX, and 960x720p60 only by what one user's log shows, so reports are welcome.
 - 720p30, 720p50 and 1080p24 can't be shown yet. The status line says so if the VTX is in one of them.
 - The picture has the shape of the VTX's camera, 4:3 or 16:9, as in the goggles (1080p30 is always 16:9). Over a 4:3
   picture the OSD's characters are narrower than in the goggles, which draw them across their whole 16:9 screen.

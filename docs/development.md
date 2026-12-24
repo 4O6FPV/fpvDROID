@@ -1530,6 +1530,43 @@ watch's decoder, made with the watch's first block of samples and gone with the 
   `hdz_replay --bench`, least of 8 by turns against main on five recordings: the equalize stage 0.0 to +0.6 % with g++
   and -1.5 to 0.0 % with clang, where stages whose code is the same moved by up to 2.6 %: scatter. No setting. Not on a
   phone. Measurements and scripts: the PR's (`logs/frame-rhythm` of its worktree) and its review's (`logs/pr92-review`).
+- **Long frames off the cycle** (`start_frame`, `due`, `start_at_header` in `frames.cpp`): a VTX makes some frames a symbol
+  longer to keep its camera's time, about one in `Mode::long_every`. A user's 960x720p60 stuttered every few seconds
+  (1.2.2, a Pixel 8, the log of 2026-12-23): 52.3 frames a second over 215 s, 13 % missing, 40 of the 1654 counted as
+  dropped; 720p60 and 540p90 were whole. The mode table had one long frame in 12 for it, and one in 7.8 gives the log's
+  frames a second (fitted to it: there is no recording of the mode). With more long frames than the table has, a frame
+  begun on schedule was a symbol early and had the next begun early too; two early, no header was a frame's own any
+  more, and after `FLY_MAX` frames they were passed over as late ones: ten frames in a row that never began. The table
+  has 8 now, the nearest. That alone is not enough: any mode loses frames so when its camera is slow enough against its
+  VTX. So:
+  - A header told by its sync ("The symbols without cells", above) begins a frame, whatever the frames before say. (Of
+    20 800 syncs on 17 recordings, as recorded and with noise to 8 dB, none was seen to be wrong.) "The frames' place
+    after a break", above, holds since only for headers told by how their symbols lie: the first of a lock, and those of
+    a VTX that sends other symbols.
+  - A frame begins on schedule only once its picture does with no header seen: a header can come a symbol late.
+  - A header a symbol after a frame is due is that frame's, which starts where it is due; the second in a row says that
+    the schedule is early, and its frame starts at the header. Begun a symbol early a frame loses nothing; begun a symbol
+    late it can lose its picture's first symbol. (Real VTXs send a header late now and then, 427 symbols after the one
+    before and then 425 in 720p60. In the recordings every picture after such a header begins at the mode's `picture_from`
+    or later, counted from it, so none was static with the frame moved: that is the synthetic transmitter's alone.)
+  - A gap the cycle does not have no longer makes the frames' place in it unknown, which cost a frame whose header was
+    lost for up to a cycle: a long gap begins the cycle anew, and a long frame that did not come when due still is.
+  - A header off the rhythm, told by how its symbols lie, is kept in mind over frames begun on schedule, so that the
+    second one puts a schedule right that a fade left late.
+  Measured, main -> this. The synthetic transmitter with long frames of its own (`Options::long_frame`; it took them from
+  the decoder's table, so no test could show this), 28 dB, 8 s, frames given: 960x720p60, one in 7.8, 428 -> 478 of 481
+  (49 to 60 a second -> 59 to 61), at 13 dB 257 -> 478; 540p90 crop, one in 10, 625 -> 717 of 721. The six modes with
+  long frames off the table, at random or each followed by a short one, or a tenth of the headers late, clean and with a
+  fifth of the headers wiped, lost banks, noise and fades, 480 runs: 99 079 -> 120 282 of 124 368 frames in their place;
+  15 runs are behind, by 5 frames at most, 12 of them 540p90 or 540p90 crop with late headers (two in a row now and
+  then). The recordings: a fifth of their headers wiped, singly or four in a row, 6564 -> 6657 frames in their place in
+  68 runs, none behind; as recorded, with noise to 8 dB and with banks lost the same cells in all 264 runs, and in 72 with
+  the known symbols ignored. Still behind: 1080p30 from a VTX that sends other symbols (none is known) with a short frame
+  after some long ones, in noise, fades or with banks lost, 3685 -> 3630 of 4768. And a header lost right after a long
+  frame that did not come can turn its frame to static in 960x720p60: up to 3 of 479, one long in 8.7 and a fifth of the
+  headers wiped, where main had none but gave some 95 frames fewer. Not on a phone, nor on a real
+  960x720p60 signal. `kp_hdz_tests` `more_long_frames_in_...`, `lost_headers_off_the_table`,
+  `the_schedule_late_after_a_fade`, `a_header_a_symbol_late_in_...`, `late_headers_keep_the_frames_place`.
 - **Lost banks** (`HdzWatch::fill_lost`, `FrontEnd::push_lost`; from apoorv1in/fpvDROID): a bank the stream lost (the
   radio's bank numbers step over it: a full USB queue, the chip's own skips) took its 205 us of samples with it, and the
   front end moved its window and gave up the frame under way: one frame a lost bank. The radio now counts the banks

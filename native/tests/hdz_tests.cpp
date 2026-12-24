@@ -70,8 +70,9 @@ static void the_frames_room() {
     uint64_t sym = 0;
     for (int f = 0; f < 62 * m.long_every; f++) {
       size_t first = 0, own = 0;
-      for (int s = 0; s < hdztx::frame_length(m, f); s++, sym++)
-        if (hdztx::carries_cells(m, f, s, sym, hdztx::header_late(m, f)))
+      const int length = hdztx::frame_length(m, f);
+      for (int s = 0; s < length; s++, sym++)
+        if (hdztx::carries_cells(m, f, s, sym, hdztx::header_late(m, f), length))
           (s < hdztx::header_end(m, f) ? first : own) += size_t(L.n_cell[hdztx::pilot_phase(sym)]);
       if (f > 0) fewest_whole = std::min(fewest_whole, before + first);
       most = std::max(most, own), before = own;
@@ -1236,9 +1237,9 @@ static void what_a_frames_word_proves() {
   CHECK(b.has(b.from + 1) && b.has(b.from + 2) && b.out_of_place <= 1 && b.locked);
 }
 
-// Headers seen late: a fade over the first ten symbols of two 540p90 crop headers in a row (symbols 3 to 12) leaves
-// each one's run of the header's kind to be found ten symbols on (its kind runs to symbol 54). A header late against
-// the frames' rhythm by no more than its mode's run allows is that frame's header seen late, not a sign that the
+// Headers seen late: a fade over the tenth symbol of two 540p90 crop headers in a row (symbol 12) leaves each one's run
+// of the header's kind to be found ten symbols on (its kind runs to symbol 54). A header late against the frames' rhythm
+// by no more than its mode's run allows is that frame's header seen late, not a sign that the
 // frames have moved: it begins nothing, and the next header, on the rhythm, begins its frame. (Before, two such headers
 // a frame apart were taken for moved frames: a frame began ten symbols late and read as another mode, the next true
 // header was passed over as off the rhythm, and three frames went where two do. MEASURED on rec-134831 as recorded:
@@ -1246,16 +1247,19 @@ static void what_a_frames_word_proves() {
 // place in the cycle (so no frame is started on schedule; a fresh front end's first frames go to settling the mode).
 // Then samples go missing in whole symbols, five of them, where the window stays on the symbols: the frames have
 // moved, and are followed.
-static void late_headers_keep_the_frames_place() {
+// From a VTX that sends the known symbols (sequences.h) every header is told by its sync, and begins its frame where it is:
+// those two, and the first one seen after the loss. (Five symbols lost are no whole turn of the four pilot phases: the
+// header right after them is not read.)
+static void late_headers_then_a_loss(bool sequences) {
   const hdz::Mode &m = hdz::k540p90crop;
   hdztx::Options o;
   o.mode = &m;
   o.offset_hz = 1e6;
-  o.sequences = false;  // (told by its sequence, a header is seen in its place or not at all)
+  o.sequences = sequences;
   o.snr_db = 35;
   o.fade_a = [](double t) {
     const hdztx::Place at = hdztx::place_at(hdz::k540p90crop, t);
-    return (at.frame == 4 || at.frame == 5) && at.symbol >= 3 && at.symbol < 13 ? 0.001 : 1.0;
+    return (at.frame == 4 || at.frame == 5) && at.symbol >= 12 && at.symbol < 13 ? 0.001 : 1.0;
   };
   hdztx::Transmitter tx(o);
   hdz::FrontEnd fe(o.offset_hz, 1, m.band);
@@ -1280,11 +1284,11 @@ static void late_headers_keep_the_frames_place() {
   const double period = hdztx::kFs / m.fps();  // (samples of the 40 MS/s a frame)
   push(size_t(9.5 * period));
   if (g_verbose)
-    std::printf("540p90 crop, headers 4 and 5 seen ten symbols late: frames 3, 6, 7 and 8 %s, %s, %s, %s\n",
-                has(3) ? "given" : "NOT GIVEN", has(6) ? "given" : "NOT GIVEN", has(7) ? "given" : "NOT GIVEN",
-                has(8) ? "given" : "NOT GIVEN");
+    std::printf("540p90 crop, headers 4 and 5 %s: frames 3, 6, 7 and 8 %s, %s, %s, %s\n",
+                sequences ? "told by their syncs" : "seen ten symbols late", has(3) ? "given" : "NOT GIVEN",
+                has(6) ? "given" : "NOT GIVEN", has(7) ? "given" : "NOT GIVEN", has(8) ? "given" : "NOT GIVEN");
   CHECK(wrong == 0);
-  CHECK(has(3) && has(6) && has(7) && has(8));
+  CHECK(has(3) && has(4) == sequences && has(5) == sequences && has(6) && has(7) && has(8));
   // five symbols' samples lost: the window stays on the symbols, and the frames come five symbols sooner
   const int cut = tx.frames_begun() - 1;  // (the frame under way: its cells after the loss are five symbols' off)
   std::vector<int16_t> lost(2 * size_t(std::lround(5 * 1056 * hdztx::kFs / (hdz::msps(m.band) * 1e6))));
@@ -1299,10 +1303,12 @@ static void late_headers_keep_the_frames_place() {
     std::printf("then five symbols lost in frame %d: the first frame after it given %d, %d frames out of place\n", cut,
                 first, wrong);
   CHECK(wrong <= 1);                              // (the frame the loss cut, when it comes)
-  CHECK(first >= 0 && first <= cut + 3);          // (the moved frames are followed from the second header on them)
+  // (the moved frames are followed from the second header seen on them, or from the first)
+  CHECK(first >= 0 && first <= cut + (sequences ? 2 : 3));
   CHECK(has(first + 1) && has(first + 2) && has(first + 3));
   CHECK(fe.status().locked);
 }
+static void late_headers_keep_the_frames_place() { late_headers_then_a_loss(false), late_headers_then_a_loss(true); }
 
 // The better of two antennas at a time (select.h): an antenna that goes dark is left for the other, which then gives
 // every frame; a clean antenna is never left, however the other one does (a change spoils the frame it falls in).
@@ -1978,6 +1984,134 @@ static void the_osd_on_the_goggles_screen() {
   }
 }
 
+// A VTX whose long frames come where its camera's time puts them, more often than its mode's table says (mode.h
+// Mode::long_every) or less often: `share` of the frames, most of them further off the table than a camera's, so that it
+// shows in 1.7 s.
+// Every frame comes, cell for cell as sent, from a VTX that sends the known symbols (sequences.h) and from one that sends
+// others. (A frame begun on schedule was a symbol early, the next long one made it two, and then the headers were passed
+// over as late ones: a user's 960x720p60 VTX lost ten frames every 1.4 s so, none of them counted.)
+static void long_frames_off_the_table(const hdz::Mode &m, double share) {
+  for (const bool sequences : {true, false}) {
+    hdztx::Options o;
+    o.mode = &m;
+    o.offset_hz = 1e6;
+    o.snr_db = 30;
+    o.sequences = sequences;
+    o.status = hdztx::vtx_byte(m);
+    o.long_frame = [share](int f) { return std::floor((f + 1) * share) > std::floor(f * share); };
+    const double secs = 1.7;
+    const Run r = decode(o, secs);
+    const int sent = int(secs / m.symbol_s() / (m.frame + share));
+    show((std::string(m.name) + ", a long frame in " + std::to_string(1 / share) +
+          (sequences ? "" : ", others than the known symbols")).c_str(), r);
+    if (g_verbose) std::printf("  %d sent\n", sent);
+    CHECK(r.frames >= sent - 8);  // (the lock, and the first status packets)
+    CHECK(r.worst >= 0.999 && r.other_mode == 0 && r.st.mode == &m);
+  }
+}
+static void more_long_frames_in_720p60() { long_frames_off_the_table(hdz::k720p60, 0.2); }
+static void more_long_frames_in_960x720p60() {
+  long_frames_off_the_table(hdz::k960x720p60, 0.1285);  // (that user's: with one in 12 in the table 10 frames went)
+  long_frames_off_the_table(hdz::k960x720p60, 0.2);
+}
+static void more_long_frames_in_540p90() { long_frames_off_the_table(hdz::k540p90, 0.16); }
+static void fewer_long_frames_in_960x720p60() { long_frames_off_the_table(hdz::k960x720p60, 0.09); }
+
+// The same with one header in five not seen (its first seven symbols faded away, the sync among them, and the end of the
+// symbol before: a tenth of the sync is enough to tell it by): each of those frames begins on schedule. (Were the frames'
+// place in the mode's cycle unknown after a gap that it does not have, a frame whose header is lost then would not begin:
+// 5 of the 19 in 720p60. In 540p90 crop, whose pictures begin at the very symbol they are taken from, a wrong place
+// after such a gap shows too: a frame begun a symbol late is static.)
+static void one_header_in_five_lost(const hdz::Mode &m, double share) {
+  for (const bool sequences : {true, false}) {
+    hdztx::Options o;
+    o.mode = &m;
+    o.offset_hz = 1e6;
+    o.snr_db = 30;
+    o.sequences = sequences;
+    o.long_frame = [share](int f) { return std::floor((f + 1) * share) > std::floor(f * share); };
+    const Run seen = decode(o, 2);
+    const auto start = [&](int f) { return f * m.frame + int(std::floor(f * share)); };  // frame f's symbol 0
+    o.fade_a = [&](double t) {
+      const double sym = t / m.symbol_s();
+      int f = int(sym / m.frame);
+      while (start(f) > sym) f--;
+      const double at = sym - start(f);
+      return f > 20 && f % 5 == 0 && at >= 2.8 && at < 10 ? 0.0 : 1.0;
+    };
+    const Run r = decode(o, 2);
+    show((std::string(m.name) + ", a long frame in " + std::to_string(1 / share) + ", one header in five lost" +
+          (sequences ? "" : ", others than the known symbols")).c_str(), r);
+    CHECK(seen.frames >= int(2 * m.fps()) - 6 && r.frames == seen.frames);  // (the lock, and settling the mode)
+    CHECK(r.worst >= 0.99);  // (the end of the symbol before is the frame before's last cells)
+  }
+}
+static void lost_headers_off_the_table() {
+  one_header_in_five_lost(hdz::k720p60, 1 / 6.6);
+  one_header_in_five_lost(hdz::k540p90crop, 1 / 10.5);
+}
+
+// A header a symbol late and the next one on time again, its picture on time: every frame comes, cell for cell, as with
+// none late. A real 720p60 VTX sends such headers now and then (MEASURED on three recordings: 427, 425 and 427 symbols
+// apart). In 540p90 crop, whose pictures begin at the very symbol they are taken from, a frame moved to its late header
+// loses the first and is static. (No recording has one there: where a header came a symbol later its picture did too.)
+static void a_header_a_symbol_late(const hdz::Mode &m) {
+  for (const bool sequences : {true, false}) {
+    hdztx::Options o;
+    o.mode = &m;
+    o.offset_hz = 1e6;
+    o.snr_db = 30;
+    o.sequences = sequences;
+    const Run on_time = decode(o, 0.6);
+    o.late = [](int f) { return f == 17 || f == 26; };
+    const Run r = decode(o, 0.6);
+    show((std::string(m.name) + ", two headers a symbol late" +
+          (sequences ? "" : ", others than the known symbols")).c_str(), r);
+    CHECK(on_time.frames >= int(0.6 * m.fps()) - 6 && r.frames == on_time.frames);  // (the lock, and settling the mode)
+    CHECK(r.worst >= 0.999);
+  }
+}
+static void a_header_a_symbol_late_in_720p60() { a_header_a_symbol_late(hdz::k720p60); }
+static void a_header_a_symbol_late_in_540p90_crop() { a_header_a_symbol_late(hdz::k540p90crop); }
+
+// The headers not seen for a while (faded away as above), and the schedule a symbol late when they are back: a long frame
+// it counted on meanwhile was not sent. (540p90 crop, whose pictures begin at the very symbol they are taken from: a
+// frame begun a symbol late loses its first and is static.) The first header back begins its frame when it is told by its
+// sync; told by how its symbols lie it may be noise's, and the second one does.
+static void the_schedule_late_after_a_fade() {
+  const hdz::Mode &m = hdz::k540p90crop;
+  constexpr int LAST_LONG = 32, FADED = 14, SENT = 66;  // faded: the 14 frames after the last long one
+  constexpr int BEGUN_LATE = 3;                         // the last of those, from the long frame that was not sent on
+  for (const bool sequences : {true, false}) {
+    hdztx::Options o;
+    o.mode = &m;
+    o.offset_hz = 1e6;
+    o.snr_db = 30;
+    o.sequences = sequences;
+    o.long_frame = [&](int f) { return f <= LAST_LONG && f % m.long_every == m.long_every - 1; };
+    const auto start = [&](int f) { return f * m.frame + std::min(f, LAST_LONG + 1) / m.long_every; };  // its symbol 0
+    o.fade_a = [&](double t) {
+      const double sym = t / m.symbol_s();
+      int f = int(sym / m.frame);
+      while (start(f) > sym) f--;
+      const double at = sym - start(f);
+      return f > LAST_LONG && f <= LAST_LONG + FADED && at >= 2.8 && at < 10 ? 0.0 : 1.0;
+    };
+    const Run r = decode(o, (start(SENT) + 60) * m.symbol_s());
+    show(sequences ? "540p90 crop, a long frame not sent while the headers are not seen"
+                   : "... from a VTX that sends others than the known symbols", r);
+    // the frames wrong, and those after them
+    const int late = BEGUN_LATE + !sequences, back = SENT - (LAST_LONG + FADED + 1) - !sequences;
+    CHECK(int(r.each.size()) > back + late);
+    if (int(r.each.size()) <= back + late) return;
+    const auto wrong = [&](auto from, auto to) { return std::count_if(from, to, [](double e) { return e < 0.99; }); };
+    if (g_verbose)
+      std::printf("  %d frames wrong, of the last %d %d\n", int(wrong(r.each.begin(), r.each.end())), back,
+                  int(wrong(r.each.end() - back, r.each.end())));
+    CHECK(wrong(r.each.begin(), r.each.end()) <= late && wrong(r.each.end() - back, r.each.end()) == 0);
+  }
+}
+
 // The modes the frames do not tell (960x720p60, 540p90: their frames' timing is 720p60's and 540p90 crop's): with
 // the VTX's status packets every frame comes in the mode they say, cell for cell; without them no frame of theirs is
 // shown as the mode the frames' timing would make it. And the narrow band's 540p60, to a narrow front end: its one
@@ -2088,6 +2222,10 @@ static const TestCase kCases[] = {
     KP_CASE(a_start_learned_and_kept_through_noise),
     KP_CASE(strips_add_up),
     KP_CASE(a_vtx_that_says_a_mode_not_decoded),
+    KP_CASE(more_long_frames_in_720p60), KP_CASE(more_long_frames_in_960x720p60),
+    KP_CASE(more_long_frames_in_540p90), KP_CASE(fewer_long_frames_in_960x720p60),
+    KP_CASE(lost_headers_off_the_table), KP_CASE(the_schedule_late_after_a_fade),
+    KP_CASE(a_header_a_symbol_late_in_720p60), KP_CASE(a_header_a_symbol_late_in_540p90_crop),
     KP_CASE(the_modes_the_status_tells),
     KP_CASE(the_band_told),
     KP_CASE(a_vtx_that_changes_mode),
