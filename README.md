@@ -127,6 +127,7 @@ On the DVR tab you can:
   10 seconds.
 - Pick the quality, or set your own bitrate.
 - Leave the OSD out of HDZero clips.
+- Record the phone's microphone with the picture. It is off, and asks for no permission, until you turn it on.
 - Limit how much space the clips take. The oldest are deleted to make room for new ones.
 
 ### Goggles mode
