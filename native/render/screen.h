@@ -386,6 +386,7 @@ private:
     _gl_ready = false;
     ANativeWindow *keep = _win;
     if (keep) ANativeWindow_acquire(keep);
+    if (context_alive) _front.leave(_dpy, _surf);
     drop_surface();
     if (_dpy != EGL_NO_DISPLAY) {
       if (_ctx != EGL_NO_CONTEXT) eglDestroyContext(_dpy, _ctx);
