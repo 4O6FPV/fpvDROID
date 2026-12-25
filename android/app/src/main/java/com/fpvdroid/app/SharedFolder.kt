@@ -16,8 +16,8 @@ import java.io.File
  * A folder of the app's on the phone's shared storage ([path]: "Movies/fpvDROID"), through MediaStore's [collection]:
  * the phone's file app shows it, and what is saved there can be shared or copied off. The app asks for no storage
  * permission, so it sees only the files this install put there. MediaStore makes the folder with its first file; until
- * then [open] shows [parent]. [cannotCreate] and [cannotPublish]: what a failed [put] says. [put] and [query] may be
- * slow (a file may be gigabytes): not on the UI thread.
+ * then [open] shows [parent]. [cannotCreate] and [cannotPublish]: what a file that cannot be made, or published, says.
+ * [put], [create] and [query] may be slow (a file may be gigabytes): not on the UI thread.
  */
 internal class SharedFolder(
     val path: String,
@@ -32,24 +32,38 @@ internal class SharedFolder(
      * no broken entry in the file app or the gallery. [write]'s answer.
      */
     fun <T> put(context: Context, name: String, mime: String, write: (Uri) -> T): T {
-        val resolver = context.contentResolver
+        val file = create(context, name, mime)
+        var published = false
+        try {
+            val answer = write(file.uri)
+            file.publish()
+            published = true
+            return answer
+        } finally {
+            if (!published) file.discard()
+        }
+    }
+
+    /** A new file there named [name], of type [mime], that other apps do not see before it is [NewFile.publish]ed. */
+    fun create(context: Context, name: String, mime: String): NewFile {
         val values = ContentValues().apply {
             put(MediaColumns.DISPLAY_NAME, name)
             put(MediaColumns.MIME_TYPE, mime)
             put(MediaColumns.RELATIVE_PATH, path)
             put(MediaColumns.IS_PENDING, 1)
         }
-        val uri = checkNotNull(resolver.insert(collection, values)) { context.getString(cannotCreate) }
-        var published = false
-        try {
-            val answer = write(uri)
-            values.clear()
-            values.put(MediaColumns.IS_PENDING, 0)
-            check(resolver.update(uri, values, null, null) == 1) { context.getString(cannotPublish) }
-            published = true
-            return answer
-        } finally {
-            if (!published) resolver.delete(uri, null, null)
+        return NewFile(context, checkNotNull(context.contentResolver.insert(collection, values)) { context.getString(cannotCreate) })
+    }
+
+    inner class NewFile(private val context: Context, val uri: Uri) {
+        fun publish() {
+            val values = ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }
+            check(context.contentResolver.update(uri, values, null, null) == 1) { context.getString(cannotPublish) }
+        }
+
+        /** The file goes, whatever is in it. */
+        fun discard() {
+            context.contentResolver.delete(uri, null, null)
         }
     }
 

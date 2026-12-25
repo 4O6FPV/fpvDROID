@@ -1,6 +1,7 @@
 package com.fpvdroid.app
 
 import android.os.SystemClock
+import android.os.ParcelFileDescriptor
 import android.view.Surface
 import org.json.JSONArray
 import org.json.JSONObject
@@ -403,6 +404,10 @@ class FakeEngine : Engine, Recorder {
     // (native/radio/recording.h, as [recording] says it: a request waits until the test takes it up, which writes its
     // samples' files, and ends it; [close] cuts it short, as the radio's closing does)
     private var recAsked: Pair<Double, String>? = null   // seconds, prefix
+    private var recInto: ParcelFileDescriptor? = null    // the file its samples go into (null: PREFIX.pk48)
+    private var recSamples = ByteArray(0)                // ... those of the recording under way
+    /** The prefix of the request waiting for samples (null: none). */
+    val recordingAsked: String? @Synchronized get() = recAsked?.second
     private var recBusy = ""
     private var recDoneS = 0.0
     private var recWritingOut = false
@@ -411,19 +416,24 @@ class FakeEngine : Engine, Recorder {
     private var recLast = ""
     private var recLastEnd = "none"
 
-    @Synchronized override fun record(seconds: Double, prefix: String) {
+    @Synchronized override fun record(seconds: Double, prefix: String, samples: ParcelFileDescriptor?) {
         rec("record", seconds, prefix)
         recAsked = if (seconds > 0) seconds to prefix else null
+        recInto = samples
     }
 
-    /** The request waiting is taken up by a watch's banks, and [doneS] of it written: its .pk48 and .seq, [bytes] each. */
+    /** The request waiting is taken up by a watch's banks, and [doneS] of it written: its samples and .seq, [bytes] each. */
     @Synchronized fun recordingRuns(doneS: Double, bytes: Int = 1000) {
         val (secs, prefix) = checkNotNull(recAsked) { "recordingRuns: nothing asked for" }
         recAsked = null
         recBusy = prefix
         recTotalS = secs
         recDoneS = doneS
-        for (end in listOf(".pk48", ".seq")) java.io.File(prefix + end).writeBytes(ByteArray(bytes) { it.toByte() })
+        val b = ByteArray(bytes) { it.toByte() }
+        java.io.File("$prefix.seq").writeBytes(b)
+        // (into the file it was given from where that stands, as the radio does)
+        recInto?.let { java.io.FileOutputStream(it.fileDescriptor).write(b) } ?: java.io.File("$prefix.pk48").writeBytes(b)
+        recSamples = b
     }
 
     /**
@@ -446,7 +456,8 @@ class FakeEngine : Engine, Recorder {
         val name = java.io.File(recBusy).name
         java.io.File("$recBusy.json").writeText("{\"format\":\"pk48\",\"sample_rate\":40000000," +
             "\"centre_hz\":5770000000,\"shift_hz\":-1000000,\"samples\":$samples,\"source\":\"fpvDROID watch\"," +
-            "\"gain_db\":30,\"pk48\":\"$name.pk48\",\"path\":\"ab\",\"dma\":4,\"seq\":\"$name.seq\"," +
+            "\"gain_db\":30,\"pk48\":\"$name.pk48\",\"pk48_bytes\":${recSamples.size}," +
+            "\"pk48_crc32\":${java.util.zip.CRC32().apply { update(recSamples) }.value},\"path\":\"ab\",\"dma\":4,\"seq\":\"$name.seq\"," +
             "\"bank_samples\":4096,\"left_out\":$leftOut" + (if (end == "cut") ",\"cut_short\":true" else "") + "}\n")
         recLast = recBusy
         recLastEnd = end
